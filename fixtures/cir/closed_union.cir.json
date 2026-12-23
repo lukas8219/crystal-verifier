@@ -1,0 +1,146 @@
+{
+  "version": "0.1",
+  "entrypoint": "fixtures/closed_union.cr",
+  "crystal_version": "1.22.3",
+  "endianness": "little",
+  "drift_hash": "0000000000000000000000000000000000000000000000000000000000000002",
+  "types": [
+    {
+      "name": "(Int32 | Nil)",
+      "kind": "union",
+      "byte_size": 8,
+      "is_flags": false,
+      "immutable": true,
+      "includes_comparable": false,
+      "variants": ["Int32", "Nil"],
+      "fields": [],
+      "invariants": [],
+      "annotations": [],
+      "span": { "file": "fixtures/closed_union.cr", "line": 1, "column": 1 }
+    }
+  ],
+  "functions": [
+    {
+      "id": "UnionOps.unwrap_or_zero",
+      "owner": "UnionOps",
+      "name": "unwrap_or_zero",
+      "params": [
+        { "name": "x", "type_name": "(Int32 | Nil)", "copy_on_pass": true }
+      ],
+      "return_type": "Int32",
+      "effects": ["Pure"],
+      "requires": [],
+      "ensures": [],
+      "guarded_locks": [],
+      "calls": [],
+      "body": [
+        {
+          "kind": "if",
+          "target": null,
+          "lock_name": null,
+          "lock_is_reentrant": false,
+          "expr": null,
+          "cond": {
+            "kind": "prim",
+            "type_name": "Bool",
+            "value": null,
+            "op": "UnionTagCheck",
+            "name": "is_a?",
+            "target": {
+              "kind": "var",
+              "type_name": "(Int32 | Nil)",
+              "value": null,
+              "op": null,
+              "name": "x",
+              "target": null,
+              "args": [],
+              "inlined_block": null,
+              "span": { "file": "fixtures/closed_union.cr", "line": 2, "column": 8 }
+            },
+            "args": [
+              {
+                "kind": "lit_string",
+                "type_name": "String",
+                "value": "Int32",
+                "op": null,
+                "name": null,
+                "target": null,
+                "args": [],
+                "inlined_block": null,
+                "span": { "file": "fixtures/closed_union.cr", "line": 2, "column": 16 }
+              }
+            ],
+            "inlined_block": null,
+            "span": { "file": "fixtures/closed_union.cr", "line": 2, "column": 8 }
+          },
+          "body": [
+            {
+              "kind": "return",
+              "target": null,
+              "lock_name": null,
+              "lock_is_reentrant": false,
+              "expr": {
+                "kind": "prim",
+                "type_name": "Int32",
+                "value": null,
+                "op": "UnionDowncastChecked",
+                "name": "as",
+                "target": {
+                  "kind": "var",
+                  "type_name": "(Int32 | Nil)",
+                  "value": null,
+                  "op": null,
+                  "name": "x",
+                  "target": null,
+                  "args": [],
+                  "inlined_block": null,
+                  "span": { "file": "fixtures/closed_union.cr", "line": 3, "column": 7 }
+                },
+                "args": [],
+                "inlined_block": null,
+                "span": { "file": "fixtures/closed_union.cr", "line": 3, "column": 7 }
+              },
+              "cond": null,
+              "body": [],
+              "else_body": [],
+              "ensure_body": [],
+              "message": null,
+              "span": { "file": "fixtures/closed_union.cr", "line": 3, "column": 7 }
+            }
+          ],
+          "else_body": [
+            {
+              "kind": "return",
+              "target": null,
+              "lock_name": null,
+              "lock_is_reentrant": false,
+              "expr": {
+                "kind": "lit_int",
+                "type_name": "Int32",
+                "value": 0,
+                "op": null,
+                "name": null,
+                "target": null,
+                "args": [],
+                "inlined_block": null,
+                "span": { "file": "fixtures/closed_union.cr", "line": 5, "column": 7 }
+              },
+              "cond": null,
+              "body": [],
+              "else_body": [],
+              "ensure_body": [],
+              "message": null,
+              "span": { "file": "fixtures/closed_union.cr", "line": 5, "column": 7 }
+            }
+          ],
+          "ensure_body": [],
+          "message": null,
+          "span": { "file": "fixtures/closed_union.cr", "line": 2, "column": 5 }
+        }
+      ],
+      "span": { "file": "fixtures/closed_union.cr", "line": 1, "column": 1 },
+      "drift_hash": "0000000000000000000000000000000000000000000000000000000000000022"
+    }
+  ],
+  "diagnostics": []
+}

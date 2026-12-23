@@ -1,0 +1,260 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/lukas8219/crystal-verifier/schemas/cir-v0.1.schema.json",
+  "title": "Crystal Intermediate Representation (CIR) v0.1",
+  "type": "object",
+  "required": [
+    "version",
+    "entrypoint",
+    "crystal_version",
+    "endianness",
+    "drift_hash",
+    "types",
+    "functions",
+    "diagnostics"
+  ],
+  "properties": {
+    "version": { "const": "0.1" },
+    "entrypoint": { "type": "string", "minLength": 1 },
+    "crystal_version": { "type": "string", "minLength": 1 },
+    "endianness": { "enum": ["little", "big"] },
+    "drift_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "types": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/TypeDef" }
+    },
+    "functions": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/Function" }
+    },
+    "diagnostics": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/Diagnostic" }
+    }
+  },
+  "$defs": {
+    "Effect": {
+      "enum": [
+        "Pure",
+        "MayRaise",
+        "LocalMut",
+        "SharedRead",
+        "SharedMut",
+        "CanYield",
+        "UnsafePtr"
+      ]
+    },
+    "Span": {
+      "type": "object",
+      "required": ["file", "line", "column"],
+      "properties": {
+        "file": { "type": "string" },
+        "line": { "type": "integer", "minimum": 0 },
+        "column": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "PrimOp": {
+      "enum": [
+        "AddChecked",
+        "SubChecked",
+        "MulChecked",
+        "AddWrap",
+        "SubWrap",
+        "MulWrap",
+        "FloorDiv",
+        "FloorMod",
+        "TruncDiv",
+        "TruncMod",
+        "FloatDiv",
+        "CrystalShl",
+        "CrystalShr",
+        "IntCastChecked",
+        "IntCmpMixed",
+        "UnionTagCheck",
+        "UnionDowncastChecked",
+        "UnionDowncastNilable",
+        "NotNilChecked",
+        "SliceIndexChecked",
+        "ArrayIndexSignedChecked",
+        "RawSpaceship",
+        "Eq",
+        "Neq",
+        "Lt",
+        "Lte",
+        "Gt",
+        "Gte",
+        "BitAnd",
+        "BitOr",
+        "BitXor",
+        "BitNot",
+        "BoolAnd",
+        "BoolOr",
+        "BoolNot"
+      ]
+    },
+    "Field": {
+      "type": "object",
+      "required": ["name", "type_name"],
+      "properties": {
+        "name": { "type": "string" },
+        "type_name": { "type": "string" },
+        "byte_size": { "type": ["integer", "null"], "minimum": 0 },
+        "guarded_by": { "type": ["string", "null"] },
+        "immutable": { "type": "boolean" },
+        "span": { "$ref": "#/$defs/Span" }
+      }
+    },
+    "TypeDef": {
+      "type": "object",
+      "required": ["name", "kind", "span"],
+      "properties": {
+        "name": { "type": "string" },
+        "kind": { "enum": ["struct", "class", "module", "enum", "union", "alias", "primitive"] },
+        "byte_size": { "type": ["integer", "null"], "minimum": 0 },
+        "is_flags": { "type": "boolean" },
+        "immutable": { "type": "boolean" },
+        "includes_comparable": { "type": "boolean" },
+        "variants": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "fields": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Field" }
+        },
+        "invariants": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "annotations": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "span": { "$ref": "#/$defs/Span" }
+      }
+    },
+    "Param": {
+      "type": "object",
+      "required": ["name", "type_name"],
+      "properties": {
+        "name": { "type": "string" },
+        "type_name": { "type": "string" },
+        "copy_on_pass": { "type": "boolean" }
+      }
+    },
+    "Expr": {
+      "type": "object",
+      "required": ["kind", "type_name", "span"],
+      "properties": {
+        "kind": {
+          "enum": [
+            "lit_int",
+            "lit_float",
+            "lit_bool",
+            "lit_string",
+            "lit_nil",
+            "lit_symbol",
+            "var",
+            "ivar",
+            "prim",
+            "call",
+            "construct",
+            "field_get",
+            "union_match",
+            "unsupported"
+          ]
+        },
+        "type_name": { "type": "string" },
+        "value": { "type": ["string", "number", "boolean", "null"] },
+        "op": { "$ref": "#/$defs/PrimOp" },
+        "name": { "type": "string" },
+        "target": { "type": ["object", "null"] },
+        "args": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Expr" }
+        },
+        "inlined_block": { "type": ["array", "null"] },
+        "span": { "$ref": "#/$defs/Span" }
+      }
+    },
+    "Stmt": {
+      "type": "object",
+      "required": ["kind", "span"],
+      "properties": {
+        "kind": {
+          "enum": [
+            "expr",
+            "assign",
+            "ivar_assign",
+            "if",
+            "while",
+            "return",
+            "break",
+            "next",
+            "raise",
+            "try_ensure",
+            "sync",
+            "yield_inline",
+            "seq",
+            "noop",
+            "unsupported"
+          ]
+        },
+        "target": { "type": ["string", "null"] },
+        "lock_name": { "type": ["string", "null"] },
+        "lock_is_reentrant": { "type": "boolean" },
+        "expr": { "type": ["object", "null"] },
+        "cond": { "type": ["object", "null"] },
+        "body": { "type": "array", "items": { "$ref": "#/$defs/Stmt" } },
+        "else_body": { "type": "array", "items": { "$ref": "#/$defs/Stmt" } },
+        "ensure_body": { "type": "array", "items": { "$ref": "#/$defs/Stmt" } },
+        "message": { "type": ["string", "null"] },
+        "span": { "$ref": "#/$defs/Span" }
+      }
+    },
+    "Function": {
+      "type": "object",
+      "required": [
+        "id",
+        "owner",
+        "name",
+        "params",
+        "return_type",
+        "effects",
+        "body",
+        "span"
+      ],
+      "properties": {
+        "id": { "type": "string" },
+        "owner": { "type": "string" },
+        "name": { "type": "string" },
+        "params": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Param" }
+        },
+        "return_type": { "type": "string" },
+        "effects": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Effect" }
+        },
+        "requires": { "type": "array", "items": { "type": "string" } },
+        "ensures": { "type": "array", "items": { "type": "string" } },
+        "guarded_locks": { "type": "array", "items": { "type": "string" } },
+        "calls": { "type": "array", "items": { "type": "string" } },
+        "body": { "type": "array", "items": { "$ref": "#/$defs/Stmt" } },
+        "span": { "$ref": "#/$defs/Span" },
+        "drift_hash": { "type": ["string", "null"] }
+      }
+    },
+    "Diagnostic": {
+      "type": "object",
+      "required": ["code", "severity", "message", "span"],
+      "properties": {
+        "code": { "type": "string" },
+        "severity": { "enum": ["info", "warning", "error"] },
+        "message": { "type": "string" },
+        "span": { "$ref": "#/$defs/Span" }
+      }
+    }
+  }
+}
