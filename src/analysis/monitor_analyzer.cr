@@ -1,0 +1,1199 @@
+require "../cir"
+require "../backend/value_lowering"
+require "../frontend/manifest"
+require "./escape_analyzer"
+require "./lock_graph"
+
+module CrystalVerifier::Analysis
+  enum MonitorUnlockKind
+    Normal
+    EarlyReturn
+    TryEnsureUnwind
+    RaiseUnwind
+  end
+
+  record MonitorUnlockObligation,
+    id : String,
+    owner : String,
+    function_id : String,
+    lock_name : String,
+    exit_kind : MonitorUnlockKind,
+    span : CIR::Span,
+    invariants : Array(String),
+    lean_theorem : String
+
+  # Formal monitor analyzer for Mutex/RWLock synchronization contracts on CIR::Module.
+  #
+  # Supports both inline annotations (`@[GuardedBy("@lock")]`, `@[Invariant("...")]`)
+  # stored in `CIR::TypeDef`/`CIR::Field` and external manifest overlay dictionaries.
+  #
+  # Checks:
+  # - `MT007_UNGUARDED_FIELD_ACCESS`: rejects reads/writes to any `guarded_by` ivar
+  #   outside a `sync` block holding that lock's capability token on `self`.
+  # - `MT005_REENTRANT_HOLD_ACROSS_CALL`: tracks static reentrancy depth of
+  #   `:reentrant` `Mutex` (`lock_is_reentrant == true`) across the interprocedural
+  #   call graph and flags when an inner `sync` exits and an external call/callback
+  #   runs while an ancestor caller still holds the same reentrant lock.
+  # - `emit_monitor_invariant_vcs`: generates Lean 4 proof obligations requiring
+  #   each monitor's `@[Invariant]` to be restored prior to every `unlock`
+  #   (normal exit, early `return`, `try_ensure` unwinding, and `raise` unwinding).
+  class MonitorAnalyzer
+    CODE_REENTRANT_HOLD  = "MT005_REENTRANT_HOLD_ACROSS_CALL"
+    CODE_UNGUARDED_FIELD = "MT007_UNGUARDED_FIELD_ACCESS"
+
+    private record ReentrantFrame,
+      owner : String,
+      lock_name : String,
+      function_id : String,
+      span : CIR::Span
+
+    private record ExitedReentrant,
+      owner : String,
+      lock_name : String,
+      inner_fn_id : String,
+      inner_exit_span : CIR::Span
+
+    getter unlock_obligations : Array(MonitorUnlockObligation)
+    @reentrant_locks : Set(Tuple(String, String))
+
+    def initialize(
+      @mod : CIR::Module,
+      guarded_by : Hash(String, String) = {} of String => String,
+      invariants : Hash(String, Array(String)) = {} of String => Array(String),
+      manifest : Frontend::Manifest? = nil,
+    )
+      @guarded_overlay = {} of String => String
+      @invariants_overlay = {} of String => Array(String)
+
+      if m = manifest
+        m.guarded_by.each { |k, v| @guarded_overlay[k] = v }
+        m.invariants.each { |k, v| @invariants_overlay[k] = v.dup }
+      end
+      guarded_by.each { |k, v| @guarded_overlay[k] = v }
+      invariants.each do |k, v|
+        existing = (@invariants_overlay[k] ||= [] of String)
+        v.each { |inv| existing << inv unless existing.includes?(inv) }
+      end
+
+      @types_by_name = {} of String => CIR::TypeDef
+      @funcs_by_id = {} of String => CIR::Function
+      @funcs_by_base_id = {} of String => Array(CIR::Function)
+      @funcs_by_owner_and_name = {} of Tuple(String, String) => Array(CIR::Function)
+
+      @mod.types.each { |td| @types_by_name[td.name] = td }
+      @mod.functions.each do |fn|
+        @funcs_by_id[fn.id] = fn
+        base_id = fn.id.split('@', 2).first
+        (@funcs_by_base_id[base_id] ||= [] of CIR::Function) << fn
+        (@funcs_by_owner_and_name[{fn.owner, fn.name}] ||= [] of CIR::Function) << fn
+      end
+
+      @reentrant_locks = Set(Tuple(String, String)).new
+      @reentrant_locks = collect_reentrant_locks
+      @unlock_obligations = [] of MonitorUnlockObligation
+    end
+
+    def self.audit(
+      mod : CIR::Module,
+      guarded_by : Hash(String, String) = {} of String => String,
+      invariants : Hash(String, Array(String)) = {} of String => Array(String),
+      manifest : Frontend::Manifest? = nil,
+    ) : Array(CIR::Diagnostic)
+      new(mod, guarded_by: guarded_by, invariants: invariants, manifest: manifest).audit
+    end
+
+    def self.emit_monitor_invariant_vcs(
+      mod : CIR::Module,
+      guarded_by : Hash(String, String) = {} of String => String,
+      invariants : Hash(String, Array(String)) = {} of String => Array(String),
+      manifest : Frontend::Manifest? = nil,
+    ) : String
+      new(mod, guarded_by: guarded_by, invariants: invariants, manifest: manifest).emit_monitor_invariant_vcs
+    end
+
+    def audit : Array(CIR::Diagnostic)
+      diags = check_guarded_fields + check_reentrant_holds
+      diags.sort_by! { |d| {d.span.file, d.span.line, d.span.column, d.code, d.message} }
+      diags
+    end
+
+    # -----------------------------------------------------------------------
+    # MT007: @[GuardedBy("@lock")] field access enforcement
+    # -----------------------------------------------------------------------
+
+    def check_guarded_fields : Array(CIR::Diagnostic)
+      diagnostics = [] of CIR::Diagnostic
+      seen = Set(Tuple(String, Int32, Int32, String)).new
+
+      @mod.functions.each do |fn|
+        next if fn.name == "initialize"
+        guarded_map = guarded_fields_for(fn.owner)
+        next if guarded_map.empty?
+
+        scan_guarded_stmts(fn, fn.body, guarded_map, [] of String, diagnostics, seen)
+      end
+
+      diagnostics.sort_by! { |d| {d.span.file, d.span.line, d.span.column, d.code, d.message} }
+      diagnostics
+    end
+
+    private def scan_guarded_stmts(
+      fn : CIR::Function,
+      stmts : Array(CIR::Stmt),
+      guarded_map : Hash(String, String),
+      held_self_locks : Array(String),
+      diagnostics : Array(CIR::Diagnostic),
+      seen : Set(Tuple(String, Int32, Int32, String)),
+    ) : Nil
+      stmts.each do |stmt|
+        if stmt.kind == "sync"
+          if cond = stmt.cond
+            scan_guarded_expr(fn, cond, guarded_map, held_self_locks, diagnostics, seen)
+          end
+          if expr = stmt.expr
+            scan_guarded_expr(fn, expr, guarded_map, held_self_locks, diagnostics, seen)
+          end
+
+          raw_lock = stmt.lock_name || "@lock"
+          next_locks = if self_lock_ref?(raw_lock)
+                         held_self_locks + [LockGraph.normalize_lock_name(raw_lock)]
+                       else
+                         held_self_locks
+                       end
+          scan_guarded_stmts(fn, stmt.body, guarded_map, next_locks, diagnostics, seen)
+          next
+        end
+
+        if cond = stmt.cond
+          scan_guarded_expr(fn, cond, guarded_map, held_self_locks, diagnostics, seen)
+        end
+        if expr = stmt.expr
+          scan_guarded_expr(fn, expr, guarded_map, held_self_locks, diagnostics, seen)
+        end
+
+        if stmt.kind == "ivar_assign" || (stmt.kind == "assign" && stmt.target.try(&.starts_with?('@')))
+          if target = stmt.target
+            verify_field_access(
+              fn: fn,
+              raw_field: target,
+              access_kind: "write",
+              span: stmt.span,
+              guarded_map: guarded_map,
+              held_self_locks: held_self_locks,
+              diagnostics: diagnostics,
+              seen: seen,
+            )
+          end
+        end
+
+        scan_guarded_stmts(fn, stmt.body, guarded_map, held_self_locks, diagnostics, seen)
+        scan_guarded_stmts(fn, stmt.else_body, guarded_map, held_self_locks, diagnostics, seen)
+        scan_guarded_stmts(fn, stmt.ensure_body, guarded_map, held_self_locks, diagnostics, seen)
+      end
+    end
+
+    private def scan_guarded_expr(
+      fn : CIR::Function,
+      expr : CIR::Expr,
+      guarded_map : Hash(String, String),
+      held_self_locks : Array(String),
+      diagnostics : Array(CIR::Diagnostic),
+      seen : Set(Tuple(String, Int32, Int32, String)),
+    ) : Nil
+      if expr.kind == "ivar"
+        if name = expr.name
+          verify_field_access(
+            fn: fn,
+            raw_field: name,
+            access_kind: "read",
+            span: expr.span,
+            guarded_map: guarded_map,
+            held_self_locks: held_self_locks,
+            diagnostics: diagnostics,
+            seen: seen,
+          )
+        end
+      end
+
+      if target = expr.target
+        scan_guarded_expr(fn, target, guarded_map, held_self_locks, diagnostics, seen)
+      end
+      expr.args.each do |arg|
+        scan_guarded_expr(fn, arg, guarded_map, held_self_locks, diagnostics, seen)
+      end
+      if block = expr.inlined_block
+        scan_guarded_stmts(fn, block, guarded_map, held_self_locks, diagnostics, seen)
+      end
+    end
+
+    private def verify_field_access(
+      fn : CIR::Function,
+      raw_field : String,
+      access_kind : String,
+      span : CIR::Span,
+      guarded_map : Hash(String, String),
+      held_self_locks : Array(String),
+      diagnostics : Array(CIR::Diagnostic),
+      seen : Set(Tuple(String, Int32, Int32, String)),
+    ) : Nil
+      norm_field = EscapeAnalyzer.normalize_ivar(raw_field)
+      required_lock = guarded_map[norm_field]?
+      return unless required_lock
+
+      norm_lock = LockGraph.normalize_lock_name(required_lock)
+      return if held_self_locks.includes?(norm_lock)
+
+      held_desc = held_self_locks.empty? ? "none" : held_self_locks.uniq.join(", ")
+      msg = "#{CODE_UNGUARDED_FIELD}: unguarded #{access_kind} of #{fn.owner}##{norm_field} in #{fn.id} at #{span}; requires capability #{norm_lock} (held: #{held_desc})"
+      dedup = {span.file, span.line, span.column, msg}
+      return if seen.includes?(dedup)
+      seen << dedup
+
+      diagnostics << CIR::Diagnostic.new(
+        code: CODE_UNGUARDED_FIELD,
+        severity: "error",
+        message: msg,
+        span: span,
+      )
+    end
+
+    private def guarded_fields_for(owner : String) : Hash(String, String)
+      map = {} of String => String
+      if td = @types_by_name[owner]?
+        td.fields.each do |field|
+          norm = EscapeAnalyzer.normalize_ivar(field.name)
+          if g = field.guarded_by
+            map[norm] = g
+          end
+        end
+      end
+
+      prefix = "#{owner}#"
+      @guarded_overlay.each do |key, lock|
+        if key.starts_with?(prefix)
+          field_part = key[prefix.size..]
+          map[EscapeAnalyzer.normalize_ivar(field_part)] = lock
+        end
+      end
+
+      map
+    end
+
+    private def self_lock_ref?(raw_lock : String) : Bool
+      trimmed = raw_lock.strip
+      return true unless trimmed.includes?('.')
+      trimmed.starts_with?("self.")
+    end
+
+    # -----------------------------------------------------------------------
+    # MT005: Reentrant Mutex hold-across-external-call trap detector
+    # -----------------------------------------------------------------------
+
+    def check_reentrant_holds : Array(CIR::Diagnostic)
+      diagnostics = [] of CIR::Diagnostic
+      seen = Set(Tuple(String, Int32, Int32, String)).new
+
+      @mod.functions.each do |fn|
+        stacks = {} of Tuple(String, String) => Array(ReentrantFrame)
+        exited = {} of Tuple(String, String) => ExitedReentrant
+        active_fns = Set{fn.id}
+        var_types = collect_fn_var_types(fn)
+        walk_reentrant_stmts(
+          fn: fn,
+          stmts: fn.body,
+          var_types: var_types,
+          stacks: stacks,
+          exited: exited,
+          active_fns: active_fns,
+          diagnostics: diagnostics,
+          seen: seen,
+        )
+      end
+
+      diagnostics.sort_by! { |d| {d.span.file, d.span.line, d.span.column, d.code, d.message} }
+      diagnostics
+    end
+
+    private def collect_reentrant_locks : Set(Tuple(String, String))
+      locks = Set(Tuple(String, String)).new
+      @mod.functions.each do |fn|
+        scan_reentrant_locks_in_stmts(fn.owner, fn.body, locks)
+      end
+      locks
+    end
+
+    private def scan_reentrant_locks_in_stmts(
+      owner : String,
+      stmts : Array(CIR::Stmt),
+      locks : Set(Tuple(String, String)),
+    ) : Nil
+      stmts.each do |stmt|
+        if stmt.kind == "sync" && stmt.lock_is_reentrant
+          raw_lock = stmt.lock_name || "@lock"
+          locks << {owner, LockGraph.normalize_lock_name(raw_lock)}
+        end
+        scan_reentrant_locks_in_stmts(owner, stmt.body, locks)
+        scan_reentrant_locks_in_stmts(owner, stmt.else_body, locks)
+        scan_reentrant_locks_in_stmts(owner, stmt.ensure_body, locks)
+        if expr = stmt.expr
+          scan_reentrant_locks_in_expr(owner, expr, locks)
+        end
+      end
+    end
+
+    private def scan_reentrant_locks_in_expr(
+      owner : String,
+      expr : CIR::Expr,
+      locks : Set(Tuple(String, String)),
+    ) : Nil
+      if target = expr.target
+        scan_reentrant_locks_in_expr(owner, target, locks)
+      end
+      expr.args.each { |a| scan_reentrant_locks_in_expr(owner, a, locks) }
+      if block = expr.inlined_block
+        scan_reentrant_locks_in_stmts(owner, block, locks)
+      end
+    end
+
+    private def walk_reentrant_stmts(
+      fn : CIR::Function,
+      stmts : Array(CIR::Stmt),
+      var_types : Hash(String, String),
+      stacks : Hash(Tuple(String, String), Array(ReentrantFrame)),
+      exited : Hash(Tuple(String, String), ExitedReentrant),
+      active_fns : Set(String),
+      diagnostics : Array(CIR::Diagnostic),
+      seen : Set(Tuple(String, Int32, Int32, String)),
+    ) : Nil
+      stmts.each do |stmt|
+        case stmt.kind
+        when "sync"
+          raw_lock = stmt.lock_name || "@lock"
+          norm_lock = LockGraph.normalize_lock_name(raw_lock)
+          key = {fn.owner, norm_lock}
+          is_reentrant = stmt.lock_is_reentrant || @reentrant_locks.includes?(key)
+
+          if is_reentrant
+            stack = (stacks[key] ||= [] of ReentrantFrame)
+            stack << ReentrantFrame.new(fn.owner, norm_lock, fn.id, stmt.span)
+            walk_reentrant_stmts(fn, stmt.body, var_types, stacks, exited, active_fns, diagnostics, seen)
+            stack.pop
+
+            # If an ancestor caller or enclosing sync STILL holds this reentrant
+            # lock after the inner `sync` exits, record it so any subsequent
+            # external call/callback is flagged as a reentrancy trap.
+            if stack.size >= 1
+              exited[key] = ExitedReentrant.new(
+                owner: fn.owner,
+                lock_name: norm_lock,
+                inner_fn_id: fn.id,
+                inner_exit_span: stmt.span,
+              )
+            else
+              exited.delete(key)
+            end
+          else
+            walk_reentrant_stmts(fn, stmt.body, var_types, stacks, exited, active_fns, diagnostics, seen)
+          end
+        when "if"
+          if cond = stmt.cond
+            walk_reentrant_expr(fn, cond, var_types, stacks, exited, active_fns, diagnostics, seen)
+          end
+          then_exited = exited.dup
+          else_exited = exited.dup
+          walk_reentrant_stmts(fn, stmt.body, var_types, stacks, then_exited, active_fns, diagnostics, seen)
+          walk_reentrant_stmts(fn, stmt.else_body, var_types, stacks, else_exited, active_fns, diagnostics, seen)
+          then_exited.each { |k, v| exited[k] ||= v }
+          else_exited.each { |k, v| exited[k] ||= v }
+        when "while"
+          if cond = stmt.cond
+            walk_reentrant_expr(fn, cond, var_types, stacks, exited, active_fns, diagnostics, seen)
+          end
+          loop_exited = exited.dup
+          walk_reentrant_stmts(fn, stmt.body, var_types, stacks, loop_exited, active_fns, diagnostics, seen)
+          loop_exited.each { |k, v| exited[k] ||= v }
+        when "try_ensure"
+          walk_reentrant_stmts(fn, stmt.body, var_types, stacks, exited, active_fns, diagnostics, seen)
+          walk_reentrant_stmts(fn, stmt.ensure_body, var_types, stacks, exited, active_fns, diagnostics, seen)
+        else
+          if cond = stmt.cond
+            walk_reentrant_expr(fn, cond, var_types, stacks, exited, active_fns, diagnostics, seen)
+          end
+          if expr = stmt.expr
+            walk_reentrant_expr(fn, expr, var_types, stacks, exited, active_fns, diagnostics, seen)
+          end
+          walk_reentrant_stmts(fn, stmt.body, var_types, stacks, exited, active_fns, diagnostics, seen)
+          walk_reentrant_stmts(fn, stmt.else_body, var_types, stacks, exited, active_fns, diagnostics, seen)
+          walk_reentrant_stmts(fn, stmt.ensure_body, var_types, stacks, exited, active_fns, diagnostics, seen)
+        end
+      end
+    end
+
+    private def walk_reentrant_expr(
+      fn : CIR::Function,
+      expr : CIR::Expr,
+      var_types : Hash(String, String),
+      stacks : Hash(Tuple(String, String), Array(ReentrantFrame)),
+      exited : Hash(Tuple(String, String), ExitedReentrant),
+      active_fns : Set(String),
+      diagnostics : Array(CIR::Diagnostic),
+      seen : Set(Tuple(String, Int32, Int32, String)),
+    ) : Nil
+      if target = expr.target
+        walk_reentrant_expr(fn, target, var_types, stacks, exited, active_fns, diagnostics, seen)
+      end
+      expr.args.each do |arg|
+        walk_reentrant_expr(fn, arg, var_types, stacks, exited, active_fns, diagnostics, seen)
+      end
+
+      if expr.kind == "call"
+        if external_call_or_callback?(fn, expr, var_types)
+          emit_reentrant_hold_diagnostics(fn, expr, stacks, exited, diagnostics, seen)
+        end
+
+        callees = resolve_callees(fn, expr, var_types)
+        callees.each do |callee_fn|
+          next if active_fns.includes?(callee_fn.id)
+
+          active_fns << callee_fn.id
+          callee_var_types = collect_fn_var_types(callee_fn)
+          walk_reentrant_stmts(
+            fn: callee_fn,
+            stmts: callee_fn.body,
+            var_types: callee_var_types,
+            stacks: stacks,
+            exited: exited,
+            active_fns: active_fns,
+            diagnostics: diagnostics,
+            seen: seen,
+          )
+          active_fns.delete(callee_fn.id)
+        end
+      end
+
+      if block = expr.inlined_block
+        walk_reentrant_stmts(fn, block, var_types, stacks, exited, active_fns, diagnostics, seen)
+      end
+    end
+
+    private def external_call_or_callback?(
+      fn : CIR::Function,
+      expr : CIR::Expr,
+      var_types : Hash(String, String),
+    ) : Bool
+      method_name = expr.name || ""
+      return true if method_name == "yield" || method_name == "call"
+
+      if target = expr.target
+        tname = target.name || ""
+        return false if tname == "self"
+
+        # Any call routed through an instance variable (e.g. `@dead_letter.route`)
+        # or a parameter/local whose type is not `fn.owner` is an external call.
+        return true if target.kind == "ivar"
+
+        recv_type = resolve_expr_type(target, fn.owner, var_types)
+        if !recv_type.empty? && recv_type != "Unknown"
+          base = EscapeAnalyzer.base_type_name(recv_type)
+          return base != fn.owner && !EscapeAnalyzer::PRIMITIVE_VALUE_TYPES.includes?(base)
+        end
+
+        return true
+      end
+
+      false
+    end
+
+    private def emit_reentrant_hold_diagnostics(
+      fn : CIR::Function,
+      call_expr : CIR::Expr,
+      stacks : Hash(Tuple(String, String), Array(ReentrantFrame)),
+      exited : Hash(Tuple(String, String), ExitedReentrant),
+      diagnostics : Array(CIR::Diagnostic),
+      seen : Set(Tuple(String, Int32, Int32, String)),
+    ) : Nil
+      call_desc = if target = call_expr.target
+                    tlabel = target.name || EscapeAnalyzer.base_type_name(target.type_name)
+                    "#{tlabel}.#{call_expr.name}"
+                  else
+                    call_expr.name || "<callback>"
+                  end
+
+      exited.each do |key, info|
+        stack = stacks[key]?
+        next unless stack && stack.size >= 1
+
+        holder = stack.first
+        msg = "#{CODE_REENTRANT_HOLD}: external call `#{call_desc}` in #{fn.id} at #{call_expr.span} runs after inner sync on reentrant #{key[0]}##{key[1]} exited (in #{info.inner_fn_id} at #{info.inner_exit_span}), while ancestor caller #{holder.function_id} (at #{holder.span}) still holds #{key[1]} at depth #{stack.size}"
+        dedup = {call_expr.span.file, call_expr.span.line, call_expr.span.column, msg}
+        next if seen.includes?(dedup)
+        seen << dedup
+
+        diagnostics << CIR::Diagnostic.new(
+          code: CODE_REENTRANT_HOLD,
+          severity: "error",
+          message: msg,
+          span: call_expr.span,
+        )
+      end
+    end
+
+    # -----------------------------------------------------------------------
+    # Lean 4 monitor invariant VC emission
+    # -----------------------------------------------------------------------
+
+    def emit_monitor_invariant_vcs(mod : CIR::Module = @mod) : String
+      if mod.same?(@mod)
+        @unlock_obligations = [] of MonitorUnlockObligation
+        return emit_vcs_for_module(@mod, @unlock_obligations)
+      end
+      obligations = [] of MonitorUnlockObligation
+      emit_vcs_for_module(mod, obligations)
+    end
+
+    private def emit_vcs_for_module(
+      mod : CIR::Module,
+      obligations : Array(MonitorUnlockObligation),
+    ) : String
+      types_by_name = {} of String => CIR::TypeDef
+      mod.types.each { |td| types_by_name[td.name] = td }
+
+      sections = [] of String
+      sections << String.build do |io|
+        io << "-- Generated by CrystalVerifier::Analysis::MonitorAnalyzer\n"
+        io << "-- Entrypoint: #{mod.entrypoint}\n"
+        io << "set_option linter.unusedVariables false\n"
+        io << "\nnamespace CrystalVerifier.Monitors\n"
+      end
+
+      emitted_any = false
+
+      mod.types.each do |td|
+        invs = invariants_for(td)
+        next if invs.empty?
+
+        emitted_any = true
+        struct_name = Backend::ValueLowering.sanitize_ident(td.name)
+        inv_name = "#{struct_name}_invariant"
+
+        sections << emit_monitor_structure(td, struct_name, inv_name, invs)
+
+        fns = mod.functions.select { |fn| fn.owner == td.name && fn.name != "initialize" }
+        fns.each do |fn|
+          counter = 0
+          collect_unlock_obligations_in_stmts(
+            td: td,
+            struct_name: struct_name,
+            inv_name: inv_name,
+            invs: invs,
+            fn: fn,
+            stmts: fn.body,
+            obligations: obligations,
+          ) do
+            counter += 1
+            counter - 1
+          end
+        end
+      end
+
+      obligations.each do |ob|
+        sections << ob.lean_theorem
+      end
+
+      unless emitted_any
+        sections << "-- No monitors with @[Invariant] declarations found."
+      end
+
+      sections << "end CrystalVerifier.Monitors\n"
+      sections.join("\n\n")
+    end
+
+    private def invariants_for(td : CIR::TypeDef) : Array(String)
+      result = [] of String
+      td.invariants.each { |inv| result << inv unless inv.strip.empty? }
+      td.annotations.each do |ann|
+        if m = ann.match(/\AInvariant\((.+)\)\z/)
+          val = m[1].strip.strip('"')
+          result << val unless val.empty?
+        end
+      end
+      if extra = @invariants_overlay[td.name]?
+        extra.each { |inv| result << inv unless inv.strip.empty? }
+      end
+      result.uniq
+    end
+
+    private def emit_monitor_structure(
+      td : CIR::TypeDef,
+      struct_name : String,
+      inv_name : String,
+      invs : Array(String),
+    ) : String
+      field_lines = td.fields.compact_map do |f|
+        bare = f.name.lstrip('@')
+        lean_t = monitor_field_lean_type(f.type_name)
+        next nil unless lean_t
+        "  #{Backend::ValueLowering.sanitize_ident(bare)} : #{lean_t}"
+      end
+      if field_lines.empty?
+        field_lines << "  _state : Int"
+      end
+
+      conj = invs.map { |inv| "(#{translate_invariant_expr(inv, td.fields, "s")})" }.join(" ∧ ")
+      String.build do |io|
+        io << "structure #{struct_name} where\n"
+        io << field_lines.join("\n") << "\n"
+        io << "  deriving Repr\n\n"
+        io << "def #{inv_name} (s : #{struct_name}) : Prop :=\n"
+        io << "  #{conj}"
+      end
+    end
+
+    private def monitor_field_lean_type(type_name : String) : String?
+      base = EscapeAnalyzer.base_type_name(type_name)
+      return nil if base == "Mutex" || base == "RWLock"
+      case base
+      when "Int8", "Int16", "Int32", "Int64", "Int128",
+           "UInt8", "UInt16", "UInt32", "UInt64", "UInt128"
+        "Int"
+      when "Bool"
+        "Bool"
+      when "String"
+        "String"
+      else
+        "Int"
+      end
+    end
+
+    private def collect_unlock_obligations_in_stmts(
+      td : CIR::TypeDef,
+      struct_name : String,
+      inv_name : String,
+      invs : Array(String),
+      fn : CIR::Function,
+      stmts : Array(CIR::Stmt),
+      obligations : Array(MonitorUnlockObligation),
+      &next_idx : -> Int32
+    ) : Nil
+      stmts.each do |stmt|
+        if stmt.kind == "sync"
+          raw_lock = stmt.lock_name || "@lock"
+          norm_lock = LockGraph.normalize_lock_name(raw_lock)
+          sync_idx = next_idx.call
+
+          state = initial_field_state(td.fields)
+          extra_params = {} of String => String
+          path_conds = [] of String
+          exit_counter = 0
+          next_exit = -> { exit_counter += 1; exit_counter - 1 }
+
+          normal_reachable = walk_sync_exit_paths(
+            td: td,
+            struct_name: struct_name,
+            inv_name: inv_name,
+            invs: invs,
+            fn: fn,
+            lock_name: norm_lock,
+            sync_idx: sync_idx,
+            stmts: stmt.body,
+            state: state,
+            path_conds: path_conds,
+            extra_params: extra_params,
+            enclosing_ensures: [] of Array(CIR::Stmt),
+            obligations: obligations,
+            next_exit: next_exit,
+          )
+
+          if normal_reachable
+            emit_single_unlock_vc(
+              td: td,
+              struct_name: struct_name,
+              inv_name: inv_name,
+              invs: invs,
+              fn: fn,
+              lock_name: norm_lock,
+              sync_idx: sync_idx,
+              exit_idx: next_exit.call,
+              exit_kind: MonitorUnlockKind::Normal,
+              span: stmt.span,
+              state: state,
+              path_conds: path_conds,
+              extra_params: extra_params,
+              obligations: obligations,
+            )
+          end
+        else
+          collect_unlock_obligations_in_stmts(
+            td, struct_name, inv_name, invs, fn, stmt.body, obligations, &next_idx
+          )
+          collect_unlock_obligations_in_stmts(
+            td, struct_name, inv_name, invs, fn, stmt.else_body, obligations, &next_idx
+          )
+          collect_unlock_obligations_in_stmts(
+            td, struct_name, inv_name, invs, fn, stmt.ensure_body, obligations, &next_idx
+          )
+        end
+      end
+    end
+
+    # Returns `true` if normal control flow can fall through past `stmts`.
+    private def walk_sync_exit_paths(
+      td : CIR::TypeDef,
+      struct_name : String,
+      inv_name : String,
+      invs : Array(String),
+      fn : CIR::Function,
+      lock_name : String,
+      sync_idx : Int32,
+      stmts : Array(CIR::Stmt),
+      state : Hash(String, String),
+      path_conds : Array(String),
+      extra_params : Hash(String, String),
+      enclosing_ensures : Array(Array(CIR::Stmt)),
+      obligations : Array(MonitorUnlockObligation),
+      next_exit : -> Int32,
+    ) : Bool
+      stmts.each do |stmt|
+        case stmt.kind
+        when "assign", "ivar_assign"
+          if (target = stmt.target) && (expr = stmt.expr)
+            if target.starts_with?('@')
+              bare = Backend::ValueLowering.sanitize_ident(target.lstrip('@'))
+              if state.has_key?(bare)
+                state[bare] = translate_expr_to_lean(expr, state, extra_params, bare)
+              end
+            end
+          end
+        when "return"
+          exit_state = state.dup
+          exit_params = extra_params.dup
+          enclosing_ensures.reverse_each do |ens|
+            apply_ensure_updates(ens, exit_state, exit_params)
+          end
+          emit_single_unlock_vc(
+            td: td,
+            struct_name: struct_name,
+            inv_name: inv_name,
+            invs: invs,
+            fn: fn,
+            lock_name: lock_name,
+            sync_idx: sync_idx,
+            exit_idx: next_exit.call,
+            exit_kind: MonitorUnlockKind::EarlyReturn,
+            span: stmt.span,
+            state: exit_state,
+            path_conds: path_conds,
+            extra_params: exit_params,
+            obligations: obligations,
+          )
+          return false
+        when "raise"
+          exit_state = state.dup
+          exit_params = extra_params.dup
+          enclosing_ensures.reverse_each do |ens|
+            apply_ensure_updates(ens, exit_state, exit_params)
+          end
+          emit_single_unlock_vc(
+            td: td,
+            struct_name: struct_name,
+            inv_name: inv_name,
+            invs: invs,
+            fn: fn,
+            lock_name: lock_name,
+            sync_idx: sync_idx,
+            exit_idx: next_exit.call,
+            exit_kind: MonitorUnlockKind::RaiseUnwind,
+            span: stmt.span,
+            state: exit_state,
+            path_conds: path_conds,
+            extra_params: exit_params,
+            obligations: obligations,
+          )
+          return false
+        when "try_ensure"
+          body_state = state.dup
+          body_conds = path_conds.dup
+          body_params = extra_params.dup
+          nested_ensures = enclosing_ensures + [stmt.ensure_body]
+          body_falls_through = walk_sync_exit_paths(
+            td: td,
+            struct_name: struct_name,
+            inv_name: inv_name,
+            invs: invs,
+            fn: fn,
+            lock_name: lock_name,
+            sync_idx: sync_idx,
+            stmts: stmt.body,
+            state: body_state,
+            path_conds: body_conds,
+            extra_params: body_params,
+            enclosing_ensures: nested_ensures,
+            obligations: obligations,
+            next_exit: next_exit,
+          )
+
+          # Apply ensure_body on the unwinding path and emit a dedicated VC.
+          unwind_state = body_state.dup
+          unwind_params = body_params.dup
+          apply_ensure_updates(stmt.ensure_body, unwind_state, unwind_params)
+          emit_single_unlock_vc(
+            td: td,
+            struct_name: struct_name,
+            inv_name: inv_name,
+            invs: invs,
+            fn: fn,
+            lock_name: lock_name,
+            sync_idx: sync_idx,
+            exit_idx: next_exit.call,
+            exit_kind: MonitorUnlockKind::TryEnsureUnwind,
+            span: stmt.span,
+            state: unwind_state,
+            path_conds: body_conds,
+            extra_params: unwind_params,
+            obligations: obligations,
+          )
+
+          unwind_state.each { |k, v| state[k] = v }
+          unwind_params.each { |k, v| extra_params[k] = v }
+          return false unless body_falls_through
+        when "if"
+          cond_lean = stmt.cond.try { |c| translate_expr_to_lean(c, state, extra_params, "cond") }
+
+          then_state = state.dup
+          then_conds = path_conds.dup
+          then_conds << cond_lean if cond_lean
+          then_params = extra_params.dup
+          then_falls = walk_sync_exit_paths(
+            td, struct_name, inv_name, invs, fn, lock_name, sync_idx,
+            stmt.body, then_state, then_conds, then_params, enclosing_ensures, obligations, next_exit,
+          )
+
+          else_state = state.dup
+          else_conds = path_conds.dup
+          else_conds << "¬(#{cond_lean})" if cond_lean
+          else_params = extra_params.dup
+          else_falls = walk_sync_exit_paths(
+            td, struct_name, inv_name, invs, fn, lock_name, sync_idx,
+            stmt.else_body, else_state, else_conds, else_params, enclosing_ensures, obligations, next_exit,
+          )
+
+          if then_falls && !else_falls
+            then_state.each { |k, v| state[k] = v }
+            then_params.each { |k, v| extra_params[k] = v }
+          elsif else_falls && !then_falls
+            else_state.each { |k, v| state[k] = v }
+            else_params.each { |k, v| extra_params[k] = v }
+          elsif !then_falls && !else_falls
+            return false
+          else
+            # Both branches fall through: keep post-branch updates conservatively
+            then_params.each { |k, v| extra_params[k] = v }
+            else_params.each { |k, v| extra_params[k] = v }
+          end
+        when "while"
+          body_state = state.dup
+          body_conds = path_conds.dup
+          body_params = extra_params.dup
+          walk_sync_exit_paths(
+            td, struct_name, inv_name, invs, fn, lock_name, sync_idx,
+            stmt.body, body_state, body_conds, body_params, enclosing_ensures, obligations, next_exit,
+          )
+        end
+      end
+      true
+    end
+
+    private def apply_ensure_updates(
+      ensure_stmts : Array(CIR::Stmt),
+      state : Hash(String, String),
+      extra_params : Hash(String, String),
+    ) : Nil
+      ensure_stmts.each do |stmt|
+        if (stmt.kind == "assign" || stmt.kind == "ivar_assign") && (target = stmt.target) && (expr = stmt.expr)
+          if target.starts_with?('@')
+            bare = Backend::ValueLowering.sanitize_ident(target.lstrip('@'))
+            if state.has_key?(bare)
+              state[bare] = translate_expr_to_lean(expr, state, extra_params, bare)
+            end
+          end
+        end
+        apply_ensure_updates(stmt.body, state, extra_params)
+        apply_ensure_updates(stmt.else_body, state, extra_params)
+      end
+    end
+
+    private def emit_single_unlock_vc(
+      td : CIR::TypeDef,
+      struct_name : String,
+      inv_name : String,
+      invs : Array(String),
+      fn : CIR::Function,
+      lock_name : String,
+      sync_idx : Int32,
+      exit_idx : Int32,
+      exit_kind : MonitorUnlockKind,
+      span : CIR::Span,
+      state : Hash(String, String),
+      path_conds : Array(String),
+      extra_params : Hash(String, String),
+      obligations : Array(MonitorUnlockObligation),
+    ) : Nil
+      fn_slug = Backend::ValueLowering.sanitize_ident(fn.id)
+      lock_slug = Backend::ValueLowering.sanitize_ident(lock_name.lstrip('@'))
+      kind_slug = exit_kind.to_s.underscore
+      vc_id = "vc_mon_#{fn_slug}_#{lock_slug}_#{sync_idx}_#{exit_idx}_#{kind_slug}"
+
+      changed = state.compact_map do |field, expr|
+        next nil if expr == "s_pre.#{field}"
+        "#{field} := #{expr}"
+      end
+      post_expr = if changed.empty?
+                    "s_pre"
+                  else
+                    "{ s_pre with #{changed.join(", ")} }"
+                  end
+
+      param_lines = ["(s_pre : #{struct_name})"]
+      extra_params.keys.sort.each do |pname|
+        param_lines << "(#{pname} : #{extra_params[pname]})"
+      end
+      param_lines << "(h_entry : #{inv_name} s_pre)"
+      path_conds.each_with_index do |cond, ci|
+        param_lines << "(h_cond_#{ci} : #{cond})"
+      end
+
+      theorem = String.build do |io|
+        io << "/-- Monitor invariant VC for `#{fn.id}` unlock (`#{kind_slug}`) via #{lock_name} at #{span} -/\n"
+        io << "theorem #{vc_id}\n"
+        param_lines.each do |pl|
+          io << "    #{pl}\n"
+        end
+        io << "    :\n"
+        io << "    let s_post := #{post_expr}\n"
+        io << "    #{inv_name} s_post := by\n"
+        io << "  unfold #{inv_name} at h_entry ⊢\n"
+        io << "  simp only []\n"
+        io << "  omega"
+      end
+
+      obligations << MonitorUnlockObligation.new(
+        id: vc_id,
+        owner: td.name,
+        function_id: fn.id,
+        lock_name: lock_name,
+        exit_kind: exit_kind,
+        span: span,
+        invariants: invs,
+        lean_theorem: theorem,
+      )
+    end
+
+    private def initial_field_state(fields : Array(CIR::Field)) : Hash(String, String)
+      state = {} of String => String
+      fields.each do |f|
+        next unless monitor_field_lean_type(f.type_name)
+        bare = Backend::ValueLowering.sanitize_ident(f.name.lstrip('@'))
+        state[bare] = "s_pre.#{bare}"
+      end
+      state
+    end
+
+    private def translate_invariant_expr(
+      raw : String,
+      fields : Array(CIR::Field),
+      state_var : String,
+    ) : String
+      expr = raw.strip
+      expr = expr.gsub(/&&/, " ∧ ")
+      expr = expr.gsub(/\|\|/, " ∨ ")
+      expr = expr.gsub(/!=/, " ≠ ")
+      expr = expr.gsub(/==/, " = ")
+      expr = expr.gsub(/>=/, " ≥ ")
+      expr = expr.gsub(/<=/, " ≤ ")
+
+      # Replace explicit `@field` references first.
+      expr = expr.gsub(/@([A-Za-z_][A-Za-z0-9_]*)/) do |_match, m|
+        "#{state_var}.#{Backend::ValueLowering.sanitize_ident(m[1])}"
+      end
+
+      # Also qualify bare field names when not already qualified with `state_var.`.
+      fields.each do |f|
+        next unless monitor_field_lean_type(f.type_name)
+        bare = Backend::ValueLowering.sanitize_ident(f.name.lstrip('@'))
+        expr = expr.gsub(/(?<!\.)\b#{Regex.escape(bare)}\b/, "#{state_var}.#{bare}")
+      end
+
+      expr.gsub(/\s+/, " ").strip
+    end
+
+    private def translate_expr_to_lean(
+      expr : CIR::Expr,
+      state : Hash(String, String),
+      extra_params : Hash(String, String),
+      hint : String,
+    ) : String
+      case expr.kind
+      when "lit_int"
+        if val = expr.value
+          str = val.as_i64?.try(&.to_s) || val.to_s
+          if str.starts_with?('-')
+            "(#{str})"
+          else
+            str
+          end
+        else
+          "0"
+        end
+      when "lit_bool"
+        expr.value.try(&.as_bool?) ? "true" : "false"
+      when "ivar"
+        if name = expr.name
+          bare = Backend::ValueLowering.sanitize_ident(name.lstrip('@'))
+          state[bare]? || "s_pre.#{bare}"
+        else
+          "0"
+        end
+      when "var"
+        if name = expr.name
+          ident = Backend::ValueLowering.sanitize_ident(name)
+          extra_params[ident] ||= monitor_field_lean_type(expr.type_name) || "Int"
+          ident
+        else
+          "0"
+        end
+      when "prim"
+        if op = expr.op
+          args = expr.args.map { |a| translate_expr_to_lean(a, state, extra_params, hint) }
+          case op
+          when CIR::PrimOp::AddChecked, CIR::PrimOp::AddWrap
+            return "(#{args[0]} + #{args[1]})" if args.size >= 2
+          when CIR::PrimOp::SubChecked, CIR::PrimOp::SubWrap
+            return "(#{args[0]} - #{args[1]})" if args.size >= 2
+          when CIR::PrimOp::MulChecked, CIR::PrimOp::MulWrap
+            return "(#{args[0]} * #{args[1]})" if args.size >= 2
+          when CIR::PrimOp::Eq
+            return "(#{args[0]} = #{args[1]})" if args.size >= 2
+          when CIR::PrimOp::Neq
+            return "(#{args[0]} ≠ #{args[1]})" if args.size >= 2
+          when CIR::PrimOp::Lt
+            return "(#{args[0]} < #{args[1]})" if args.size >= 2
+          when CIR::PrimOp::Lte
+            return "(#{args[0]} ≤ #{args[1]})" if args.size >= 2
+          when CIR::PrimOp::Gt
+            return "(#{args[0]} > #{args[1]})" if args.size >= 2
+          when CIR::PrimOp::Gte
+            return "(#{args[0]} ≥ #{args[1]})" if args.size >= 2
+          when CIR::PrimOp::BoolAnd
+            return "(#{args[0]} ∧ #{args[1]})" if args.size >= 2
+          when CIR::PrimOp::BoolOr
+            return "(#{args[0]} ∨ #{args[1]})" if args.size >= 2
+          when CIR::PrimOp::BoolNot
+            return "(¬#{args[0]})" if args.size >= 1
+          end
+        end
+        fresh = "v_#{Backend::ValueLowering.sanitize_ident(hint)}_#{extra_params.size}"
+        extra_params[fresh] = "Int"
+        fresh
+      else
+        fresh = "v_#{Backend::ValueLowering.sanitize_ident(hint)}_#{extra_params.size}"
+        extra_params[fresh] = "Int"
+        fresh
+      end
+    end
+
+    # -----------------------------------------------------------------------
+    # Shared helper utilities
+    # -----------------------------------------------------------------------
+
+    private def resolve_callees(
+      caller_fn : CIR::Function,
+      expr : CIR::Expr,
+      var_types : Hash(String, String),
+    ) : Array(CIR::Function)
+      method_name = expr.name
+      return [] of CIR::Function unless method_name && !method_name.empty?
+
+      target = expr.target
+      if target.nil? || target.name == "self"
+        if list = @funcs_by_owner_and_name[{caller_fn.owner, method_name}]?
+          return list
+        end
+        return @funcs_by_base_id[method_name]? || [] of CIR::Function
+      end
+
+      recv_type = resolve_expr_type(target, caller_fn.owner, var_types)
+      if !recv_type.empty? && recv_type != "Unknown"
+        base_type = EscapeAnalyzer.base_type_name(recv_type)
+        if list = @funcs_by_owner_and_name[{base_type, method_name}]?
+          return list
+        end
+        if list = @funcs_by_owner_and_name[{recv_type, method_name}]?
+          return list
+        end
+      end
+
+      if tname = target.name
+        if list = @funcs_by_owner_and_name[{tname, method_name}]?
+          return list
+        end
+      end
+
+      [] of CIR::Function
+    end
+
+    private def resolve_expr_type(
+      expr : CIR::Expr,
+      owner : String,
+      var_types : Hash(String, String),
+    ) : String
+      if !expr.type_name.empty? && expr.type_name != "Unknown"
+        return expr.type_name
+      end
+      if name = expr.name
+        if t = var_types[name]?
+          return t
+        end
+        if name.starts_with?('@')
+          if td = @types_by_name[owner]?
+            norm = EscapeAnalyzer.normalize_ivar(name)
+            if field = td.fields.find { |f| EscapeAnalyzer.normalize_ivar(f.name) == norm }
+              return field.type_name
+            end
+          end
+        end
+      end
+      ""
+    end
+
+    private def collect_fn_var_types(fn : CIR::Function) : Hash(String, String)
+      types = {} of String => String
+      fn.params.each do |p|
+        if !p.type_name.empty? && p.type_name != "Unknown"
+          types[p.name] = p.type_name
+        end
+      end
+      if td = @types_by_name[fn.owner]?
+        td.fields.each do |f|
+          if !f.type_name.empty? && f.type_name != "Unknown"
+            types[EscapeAnalyzer.normalize_ivar(f.name)] = f.type_name
+          end
+        end
+      end
+      scan_var_types(fn.body, types)
+      types
+    end
+
+    private def scan_var_types(stmts : Array(CIR::Stmt), types : Hash(String, String)) : Nil
+      stmts.each do |stmt|
+        if (target = stmt.target) && (expr = stmt.expr)
+          if !expr.type_name.empty? && expr.type_name != "Unknown"
+            types[target] ||= expr.type_name
+          end
+        end
+        scan_var_types(stmt.body, types)
+        scan_var_types(stmt.else_body, types)
+        scan_var_types(stmt.ensure_body, types)
+      end
+    end
+  end
+end
