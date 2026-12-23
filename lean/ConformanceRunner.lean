@@ -88,6 +88,25 @@ def evalLine (line : String) : String :=
       let a : PriorityPos := ⟨BitVec.ofNat 32 (s1.toNat!), BitVec.ofNat 32 (p1.toNat!), BitVec.ofNat 8 (r1.toNat!)⟩
       let b : PriorityPos := ⟨BitVec.ofNat 32 (s2.toNat!), BitVec.ofNat 32 (p2.toNat!), BitVec.ofNat 8 (r2.toNat!)⟩
       formatOutcome (.ok (toString (PriorityPos.rawCmp a b)))
+    | ["bytes_u32_le", b0, b1, b2, b3] =>
+      let bv := BytesView.ofArray [b0.toNat!.toUInt8, b1.toNat!.toUInt8, b2.toNat!.toUInt8, b3.toNat!.toUInt8]
+      fmtBvU (bv.readU32 0 .little)
+    | ["bytes_u32_be", b0, b1, b2, b3] =>
+      let bv := BytesView.ofArray [b0.toNat!.toUInt8, b1.toNat!.toUInt8, b2.toNat!.toUInt8, b3.toNat!.toUInt8]
+      fmtBvU (bv.readU32 0 .big)
+    | ["bytes_sub_get", start, len, idx] =>
+      let bv := BytesView.ofArray [10, 20, 30, 40, 50]
+      let r : Except CrystalExn UInt8 := do
+        let sub ← bv.subslice (start.toNat!) (len.toNat!)
+        sub.get (idx.toNat!)
+      match r with
+      | .ok v    => formatOutcome (.ok (toString v.toNat))
+      | .error e => formatOutcome (.error e)
+    | ["find_first_ge", limit, target] =>
+      match findFirstGe 64 (limit.toNat!) (target.toNat!) with
+      | .ok (some v) => formatOutcome (.ok (toString v))
+      | .ok none     => formatOutcome (.ok "null")
+      | .error e     => formatOutcome (.error e)
     | _ =>
       formatOutcome (.error (.userExn "UnknownVector"))
 

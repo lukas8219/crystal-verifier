@@ -114,6 +114,14 @@ module CrystalVerifier::Conformance
         "not_nil|N|0",
         "raw_cmp_prio|1|10|0|1|10|5",
         "raw_cmp_prio|1|10|0|2|0|0",
+        # M1 #5: BytesView endianness, subslice, OOB IndexError, whileFuel early return
+        "bytes_u32_le|1|2|3|4",
+        "bytes_u32_be|1|2|3|4",
+        "bytes_sub_get|1|3|2",
+        "bytes_sub_get|1|3|3",
+        "bytes_sub_get|4|2|0",
+        "find_first_ge|5|3",
+        "find_first_ge|5|9",
       ]
     end
 
@@ -241,6 +249,29 @@ module CrystalVerifier::Conformance
             puts fmt_ok(ov.not_nil!.to_s)
           when "raw_cmp_prio"
             puts fmt_ok(raw_cmp_prio(parts[1].to_u32, parts[2].to_u32, parts[3].to_u8, parts[4].to_u32, parts[5].to_u32, parts[6].to_u8).to_s)
+          when "bytes_u32_le"
+            bs = Bytes[parts[1].to_u8, parts[2].to_u8, parts[3].to_u8, parts[4].to_u8]
+            puts fmt_ok(IO::ByteFormat::LittleEndian.decode(UInt32, bs).to_s)
+          when "bytes_u32_be"
+            bs = Bytes[parts[1].to_u8, parts[2].to_u8, parts[3].to_u8, parts[4].to_u8]
+            puts fmt_ok(IO::ByteFormat::NetworkEndian.decode(UInt32, bs).to_s)
+          when "bytes_sub_get"
+            bs = Bytes[10_u8, 20_u8, 30_u8, 40_u8, 50_u8]
+            sub = bs[parts[1].to_i32, parts[2].to_i32]
+            puts fmt_ok(sub[parts[3].to_i32].to_s)
+          when "find_first_ge"
+            limit = parts[1].to_i32
+            target = parts[2].to_i32
+            found : Int32? = nil
+            i = 0
+            while i < limit
+              if i >= target
+                found = i
+                break
+              end
+              i += 1
+            end
+            puts fmt_ok(found ? found.to_s : "null")
           else
             raise "UnknownVector"
           end
