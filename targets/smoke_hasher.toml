@@ -1,0 +1,3 @@
+name = "lavinmq_smoke_hasher"
+entrypoint = "/home/antigravity/lukas8219/lavinmq/src/lavinmq.cr"
+targets = ["RingConsistentHasher"]

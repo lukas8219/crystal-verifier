@@ -1,0 +1,612 @@
+require "digest/sha256"
+require "../cir"
+require "./compiler_hook"
+require "./manifest"
+
+module CrystalVerifier::Frontend
+  # Lowers a post-semantic Crystal::Program into deterministic CIR v0.1 JSON
+  # with Effect Lattice inference, SubsetGate diagnostics, and SHA-256 AST drift hashing.
+  class CirDumper
+    getter diagnostics : Array(CIR::Diagnostic)
+
+    def initialize(
+      @analysis : AnalysisResult,
+      @manifest : Manifest? = nil,
+    )
+      @diagnostics = [] of CIR::Diagnostic
+      @visited_types = Set(String).new
+      @types = {} of String => CIR::TypeDef
+      @functions = {} of String => CIR::Function
+    end
+
+    def dump : CIR::Module
+      collect_types(@analysis.program)
+
+      sorted_types = @types.values.sort_by(&.name)
+      sorted_funcs = @functions.values.sort_by(&.id)
+      sorted_diags = @diagnostics.sort_by { |d| {d.span.file, d.span.line, d.span.column, d.code, d.message} }
+
+      drift_hash = compute_module_drift_hash(sorted_types, sorted_funcs)
+
+      CIR::Module.new(
+        entrypoint: @analysis.entrypoint,
+        drift_hash: drift_hash,
+        types: sorted_types,
+        functions: sorted_funcs,
+        diagnostics: sorted_diags,
+        crystal_version: Crystal::VERSION,
+        endianness: "little",
+      )
+    end
+
+    private def collect_types(container : Crystal::Type) : Nil
+      subtypes = container.types?
+      return unless subtypes
+
+      subtypes.keys.sort.each do |name|
+        type = subtypes[name]
+        full_name = type.to_s
+        next if @visited_types.includes?(full_name)
+        @visited_types << full_name
+
+        # Skip crystal stdlib/compiler internal namespace dumps unless explicitly targeted
+        should_extract = selected_type?(type)
+        if should_extract
+          extract_type_and_defs(type)
+        end
+
+        collect_types(type)
+      end
+    end
+
+    private def selected_type?(type : Crystal::Type) : Bool
+      full_name = type.to_s
+      if has_annotation?(type, "Verify")
+        return true
+      end
+      if m = @manifest
+        if m.targets.empty? && !m.audit_all_classes
+          return user_defined_type?(type)
+        end
+        return true if m.matches_target?(full_name)
+        if defs = type.defs
+          return true if defs.keys.any? { |dn| m.matches_target?(full_name, dn) }
+        end
+        return false
+      end
+      user_defined_type?(type)
+    end
+
+    private def user_defined_type?(type : Crystal::Type) : Bool
+      locs = type.locations
+      return false unless locs && !locs.empty?
+      entry_dir = File.dirname(@analysis.entrypoint)
+      locs.any? do |loc|
+        file = loc.filename.as?(String)
+        next false unless file
+        file.starts_with?(entry_dir) && !file.includes?("/lib/")
+      end
+    end
+
+    private def has_annotation?(type : Crystal::Type, ann_name : String) : Bool
+      return false unless type.responds_to?(:all_annotations)
+      anns = type.all_annotations
+      return false unless anns
+      anns.any? { |a| (a.type?.try(&.to_s) || a.path.to_s) == ann_name }
+    end
+
+    private def has_def_annotation?(d : Crystal::Def, ann_name : String) : Bool
+      anns = d.annotations(ann_name)
+      return false unless anns
+      !anns.empty?
+    rescue
+      false
+    end
+
+    private def extract_type_and_defs(type : Crystal::Type) : Nil
+      full_name = type.to_s
+      kind = classify_type(type)
+      return unless kind
+
+      fields = extract_fields(type)
+      variants = [] of String
+      if type.is_a?(Crystal::UnionType)
+        variants = type.union_types.map(&.to_s).sort
+      end
+
+      includes_comparable = false
+      if type.is_a?(Crystal::ModuleType)
+        includes_comparable = type.parents.try(&.any? { |p| p.to_s == "Comparable" }) || false
+      end
+
+      is_flags = type.is_a?(Crystal::EnumType) && has_annotation?(type, "Flags")
+      immutable = has_annotation?(type, "Immutable") ||
+                  (@manifest.try(&.immutables.includes?(full_name)) || false)
+
+      invariants = extract_string_annotations(type, "Invariant")
+      if m = @manifest
+        if extra = m.invariants[full_name]?
+          invariants = (invariants + extra).uniq
+        end
+      end
+
+      ann_names = [] of String
+      if type.responds_to?(:all_annotations)
+        if anns = type.all_annotations
+          ann_names = anns.map { |a| a.type?.try(&.to_s) || a.path.to_s }.uniq.sort
+        end
+      end
+
+      span = type_span(type)
+      @types[full_name] = CIR::TypeDef.new(
+        name: full_name,
+        kind: kind,
+        span: span,
+        is_flags: is_flags,
+        immutable: immutable,
+        includes_comparable: includes_comparable,
+        variants: variants,
+        fields: fields,
+        invariants: invariants,
+        annotations: ann_names,
+      )
+
+      if defs = type.defs
+        defs.keys.sort.each do |def_name|
+          defs[def_name].each_with_index do |dwm, idx|
+            d = dwm.def
+            next unless selected_def?(full_name, d)
+            extract_def(full_name, d, idx)
+          end
+        end
+      end
+
+      if type.responds_to?(:metaclass) && type.metaclass != type
+        meta = type.metaclass
+        if mdefs = meta.defs
+          mdefs.keys.sort.each do |def_name|
+            mdefs[def_name].each_with_index do |dwm, idx|
+              d = dwm.def
+              next unless selected_def?("#{full_name}.class", d) || selected_def?(full_name, d)
+              extract_def(full_name, d, idx, is_class_method: true)
+            end
+          end
+        end
+      end
+    end
+
+    private def selected_def?(owner : String, d : Crystal::Def) : Bool
+      if d.location.try { |l| l.filename.as?(String) }.try { |f| f.starts_with?("/usr/share/crystal/") }
+        return false
+      end
+      if m = @manifest
+        return true if m.audit_all_classes && m.targets.empty?
+        return true if m.matches_target?(owner, d.name)
+        return true if m.targets.empty?
+        return false
+      end
+      true
+    end
+
+    private def classify_type(type : Crystal::Type) : CIR::TypeKind?
+      case type
+      when Crystal::EnumType
+        CIR::TypeKind::Enum
+      when Crystal::UnionType
+        CIR::TypeKind::Union
+      when Crystal::AliasType
+        CIR::TypeKind::Alias
+      when Crystal::NonGenericClassType
+        type.struct? ? CIR::TypeKind::Struct : CIR::TypeKind::Class
+      when Crystal::GenericClassType
+        type.struct? ? CIR::TypeKind::Struct : CIR::TypeKind::Class
+      when Crystal::GenericClassInstanceType
+        type.struct? ? CIR::TypeKind::Struct : CIR::TypeKind::Class
+      when Crystal::NonGenericModuleType, Crystal::GenericModuleType
+        CIR::TypeKind::Module
+      else
+        nil
+      end
+    end
+
+    private def extract_fields(type : Crystal::Type) : Array(CIR::Field)
+      fields = [] of CIR::Field
+      return fields unless type.responds_to?(:instance_vars)
+      ivars = type.instance_vars
+      ivars.keys.sort.each do |ivar_name|
+        ivar = ivars[ivar_name]
+        guarded_by = @manifest.try(&.guarded_by["#{type}##{ivar_name}"]?)
+        span = ivar.location.try { |l| span_from_loc(l) }
+        fields << CIR::Field.new(
+          name: ivar_name,
+          type_name: ivar.type?.try(&.to_s) || "Unknown",
+          guarded_by: guarded_by,
+          immutable: false,
+          span: span,
+        )
+      end
+      fields
+    rescue
+      fields || [] of CIR::Field
+    end
+
+    private def extract_def(owner : String, d : Crystal::Def, overload_idx : Int32, is_class_method : Bool = false) : Nil
+      sep = is_class_method ? "." : "#"
+      base_id = "#{owner}#{sep}#{d.name}"
+      id = @functions.has_key?(base_id) ? "#{base_id}@#{overload_idx}" : base_id
+
+      params = d.args.map do |arg|
+        tname = arg.type?.try(&.to_s) || arg.restriction.try(&.to_s) || "Unknown"
+        CIR::Param.new(
+          name: arg.name,
+          type_name: tname,
+          copy_on_pass: value_type_name?(tname),
+        )
+      end
+
+      effects = Set(CIR::Effect).new
+      calls = Set(String).new
+      guarded_locks = Set(String).new
+
+      body_stmts = lower_node_to_stmts(d.body, effects, calls, guarded_locks)
+      effect_list = effects.empty? ? [CIR::Effect::Pure] : CIR::EffectSet.new(effects.to_a).effects
+      ret_type = d.type?.try(&.to_s) || d.body.type?.try(&.to_s) || d.return_type.try(&.to_s) || "Nil"
+      span = span_from_node(d)
+      fn_hash = Digest::SHA256.hexdigest("#{id}|#{ret_type}|#{params.map(&.type_name).join(",")}|#{d.body}")
+
+      @functions[id] = CIR::Function.new(
+        id: id,
+        owner: owner,
+        name: d.name,
+        params: params,
+        return_type: ret_type,
+        effects: effect_list,
+        guarded_locks: guarded_locks.to_a.sort,
+        calls: calls.to_a.sort,
+        body: body_stmts,
+        span: span,
+        drift_hash: fn_hash,
+      )
+    end
+
+    private def lower_node_to_stmts(
+      node : Crystal::ASTNode,
+      effects : Set(CIR::Effect),
+      calls : Set(String),
+      guarded_locks : Set(String),
+    ) : Array(CIR::Stmt)
+      stmts = [] of CIR::Stmt
+      case node
+      when Crystal::Nop
+        return stmts
+      when Crystal::Expressions
+        node.expressions.each do |sub|
+          stmts.concat(lower_node_to_stmts(sub, effects, calls, guarded_locks))
+        end
+      when Crystal::Assign
+        rhs = lower_expr(node.value, effects, calls, guarded_locks)
+        stmts << CIR::Stmt.new(
+          kind: "assign",
+          target: node.target.to_s,
+          expr: rhs,
+          span: span_from_node(node),
+        )
+      when Crystal::OpAssign
+        rhs = lower_expr(node.value, effects, calls, guarded_locks)
+        effects << CIR::Effect::LocalMut if node.target.is_a?(Crystal::InstanceVar)
+        stmts << CIR::Stmt.new(
+          kind: node.target.is_a?(Crystal::InstanceVar) ? "ivar_assign" : "assign",
+          target: node.target.to_s,
+          expr: rhs,
+          span: span_from_node(node),
+        )
+      when Crystal::If
+        cond = lower_expr(node.cond, effects, calls, guarded_locks)
+        then_body = lower_node_to_stmts(node.then, effects, calls, guarded_locks)
+        else_body = lower_node_to_stmts(node.else, effects, calls, guarded_locks)
+        stmts << CIR::Stmt.new(
+          kind: "if",
+          cond: cond,
+          body: then_body,
+          else_body: else_body,
+          span: span_from_node(node),
+        )
+      when Crystal::While
+        cond = lower_expr(node.cond, effects, calls, guarded_locks)
+        body = lower_node_to_stmts(node.body, effects, calls, guarded_locks)
+        stmts << CIR::Stmt.new(
+          kind: "while",
+          cond: cond,
+          body: body,
+          span: span_from_node(node),
+        )
+      when Crystal::Until
+        cond = lower_expr(node.cond, effects, calls, guarded_locks)
+        body = lower_node_to_stmts(node.body, effects, calls, guarded_locks)
+        stmts << CIR::Stmt.new(
+          kind: "while",
+          cond: CIR::Expr.new(
+            kind: "prim",
+            type_name: "Bool",
+            op: CIR::PrimOp::BoolNot,
+            name: "!",
+            args: [cond],
+            span: span_from_node(node.cond),
+          ),
+          body: body,
+          span: span_from_node(node),
+        )
+      when Crystal::Return
+        val = node.exp.try { |e| lower_expr(e, effects, calls, guarded_locks) }
+        stmts << CIR::Stmt.new(
+          kind: "return",
+          expr: val,
+          span: span_from_node(node),
+        )
+      when Crystal::Break
+        val = node.exp.try { |e| lower_expr(e, effects, calls, guarded_locks) }
+        stmts << CIR::Stmt.new(kind: "break", expr: val, span: span_from_node(node))
+      when Crystal::Next
+        val = node.exp.try { |e| lower_expr(e, effects, calls, guarded_locks) }
+        stmts << CIR::Stmt.new(kind: "next", expr: val, span: span_from_node(node))
+      when Crystal::ExceptionHandler
+        body = lower_node_to_stmts(node.body, effects, calls, guarded_locks)
+        ensure_body = node.ensure.try { |e| lower_node_to_stmts(e, effects, calls, guarded_locks) } || [] of CIR::Stmt
+        stmts << CIR::Stmt.new(
+          kind: "try_ensure",
+          body: body,
+          ensure_body: ensure_body,
+          span: span_from_node(node),
+        )
+      when Crystal::Call
+        if node.name == "synchronize" && node.block
+          lock_name = node.obj.try(&.to_s) || "@lock"
+          guarded_locks << lock_name
+          effects << CIR::Effect::SharedMut
+          block_body = lower_node_to_stmts(node.block.not_nil!.body, effects, calls, guarded_locks)
+          stmts << CIR::Stmt.new(
+            kind: "sync",
+            lock_name: lock_name,
+            body: block_body,
+            span: span_from_node(node),
+          )
+        elsif node.name == "raise"
+          effects << CIR::Effect::MayRaise
+          stmts << CIR::Stmt.new(
+            kind: "raise",
+            message: node.args.first?.try(&.to_s),
+            span: span_from_node(node),
+          )
+        else
+          # Check for mutating Hash.new { |h, k| ... }
+          if hash_default_block?(node)
+            @diagnostics << CIR::Diagnostic.new(
+              code: "SG001_MUTATING_HASH_DEFAULT",
+              severity: "error",
+              message: "Hash.new with default block is forbidden by SubsetGate (mutates on read)",
+              span: span_from_node(node),
+            )
+          end
+          expr = lower_expr(node, effects, calls, guarded_locks)
+          stmts << CIR::Stmt.new(kind: "expr", expr: expr, span: span_from_node(node))
+        end
+      else
+        expr = lower_expr(node, effects, calls, guarded_locks)
+        stmts << CIR::Stmt.new(kind: "expr", expr: expr, span: span_from_node(node))
+      end
+      stmts
+    end
+
+    private def lower_expr(
+      node : Crystal::ASTNode,
+      effects : Set(CIR::Effect),
+      calls : Set(String),
+      guarded_locks : Set(String),
+    ) : CIR::Expr
+      tname = node.type?.try(&.to_s) || "Unknown"
+      span = span_from_node(node)
+
+      case node
+      when Crystal::NumberLiteral
+        CIR::Expr.new(kind: node.kind.to_s.starts_with?('f') ? "lit_float" : "lit_int", type_name: tname, value: JSON::Any.new(node.value), span: span)
+      when Crystal::BoolLiteral
+        CIR::Expr.new(kind: "lit_bool", type_name: "Bool", value: JSON::Any.new(node.value), span: span)
+      when Crystal::StringLiteral
+        CIR::Expr.new(kind: "lit_string", type_name: "String", value: JSON::Any.new(node.value), span: span)
+      when Crystal::NilLiteral
+        CIR::Expr.new(kind: "lit_nil", type_name: "Nil", span: span)
+      when Crystal::SymbolLiteral
+        CIR::Expr.new(kind: "lit_symbol", type_name: "Symbol", value: JSON::Any.new(node.value), span: span)
+      when Crystal::Var
+        CIR::Expr.new(kind: "var", type_name: tname, name: node.name, span: span)
+      when Crystal::InstanceVar
+        CIR::Expr.new(kind: "ivar", type_name: tname, name: node.name, span: span)
+      when Crystal::IsA
+        CIR::Expr.new(
+          kind: "prim",
+          type_name: "Bool",
+          op: CIR::PrimOp::UnionTagCheck,
+          name: "is_a?",
+          target: lower_expr(node.obj, effects, calls, guarded_locks),
+          args: [CIR::Expr.new(kind: "lit_string", type_name: "String", value: JSON::Any.new(node.const.to_s), span: span_from_node(node.const))],
+          span: span,
+        )
+      when Crystal::Cast
+        effects << CIR::Effect::MayRaise
+        CIR::Expr.new(
+          kind: "prim",
+          type_name: tname,
+          op: CIR::PrimOp::UnionDowncastChecked,
+          name: "as",
+          target: lower_expr(node.obj, effects, calls, guarded_locks),
+          span: span,
+        )
+      when Crystal::NilableCast
+        CIR::Expr.new(
+          kind: "prim",
+          type_name: tname,
+          op: CIR::PrimOp::UnionDowncastNilable,
+          name: "as?",
+          target: lower_expr(node.obj, effects, calls, guarded_locks),
+          span: span,
+        )
+      when Crystal::Call
+        if expanded = node.expanded
+          return lower_expr(expanded, effects, calls, guarded_locks)
+        end
+
+        calls << (node.obj ? "#{node.obj.not_nil!.type?.try(&.to_s) || node.obj}##{node.name}" : node.name)
+        prim_op = classify_prim_op(node)
+        target_expr = node.obj.try { |o| lower_expr(o, effects, calls, guarded_locks) }
+        arg_exprs = node.args.map { |a| lower_expr(a, effects, calls, guarded_locks) }
+
+        if node.name == "yield" || node.name == "spawn" || node.name == "sleep" || node.name == "receive"
+          effects << CIR::Effect::CanYield
+        end
+        if node.name.includes?("unsafe") || node.name == "mmap" || node.name == "munmap"
+          effects << CIR::Effect::UnsafePtr
+        end
+
+        if prim_op
+          if may_raise_prim_op?(prim_op)
+            effects << CIR::Effect::MayRaise
+          end
+          all_args = target_expr ? ([target_expr] + arg_exprs) : arg_exprs
+          CIR::Expr.new(
+            kind: "prim",
+            type_name: tname,
+            op: prim_op,
+            name: node.name,
+            args: all_args,
+            span: span,
+          )
+        else
+          CIR::Expr.new(
+            kind: "call",
+            type_name: tname,
+            name: node.name,
+            target: target_expr,
+            args: arg_exprs,
+            span: span,
+          )
+        end
+      else
+        CIR::Expr.new(
+          kind: "unsupported",
+          type_name: tname,
+          name: node.class.name,
+          span: span,
+        )
+      end
+    end
+
+    private def may_raise_prim_op?(op : CIR::PrimOp) : Bool
+      op.in?(
+        CIR::PrimOp::AddChecked,
+        CIR::PrimOp::SubChecked,
+        CIR::PrimOp::MulChecked,
+        CIR::PrimOp::FloorDiv,
+        CIR::PrimOp::FloorMod,
+        CIR::PrimOp::TruncDiv,
+        CIR::PrimOp::TruncMod,
+        CIR::PrimOp::IntCastChecked,
+        CIR::PrimOp::NotNilChecked,
+        CIR::PrimOp::SliceIndexChecked,
+        CIR::PrimOp::ArrayIndexSignedChecked,
+        CIR::PrimOp::UnionDowncastChecked,
+      )
+    end
+
+    private def classify_prim_op(call : Crystal::Call) : CIR::PrimOp?
+      case call.name
+      when "not_nil!"  then CIR::PrimOp::NotNilChecked
+      when "+"         then CIR::PrimOp::AddChecked
+      when "-"         then CIR::PrimOp::SubChecked
+      when "*"         then CIR::PrimOp::MulChecked
+      when "&+"        then CIR::PrimOp::AddWrap
+      when "&-"        then CIR::PrimOp::SubWrap
+      when "&*"        then CIR::PrimOp::MulWrap
+      when "//"        then CIR::PrimOp::FloorDiv
+      when "%"         then CIR::PrimOp::FloorMod
+      when "tdiv"      then CIR::PrimOp::TruncDiv
+      when "remainder" then CIR::PrimOp::TruncMod
+      when "/"         then CIR::PrimOp::FloatDiv
+      when "<<"        then CIR::PrimOp::CrystalShl
+      when ">>"        then CIR::PrimOp::CrystalShr
+      when "<=>"       then CIR::PrimOp::RawSpaceship
+      when "=="        then CIR::PrimOp::Eq
+      when "!="        then CIR::PrimOp::Neq
+      when "<"         then CIR::PrimOp::Lt
+      when "<="        then CIR::PrimOp::Lte
+      when ">"         then CIR::PrimOp::Gt
+      when ">="        then CIR::PrimOp::Gte
+      when "&"         then CIR::PrimOp::BitAnd
+      when "|"         then CIR::PrimOp::BitOr
+      when "^"         then CIR::PrimOp::BitXor
+      when "~"         then CIR::PrimOp::BitNot
+      when "to_i8", "to_i16", "to_i32", "to_i64", "to_u8", "to_u16", "to_u32", "to_u64"
+        CIR::PrimOp::IntCastChecked
+      when "[]"
+        obj_t = call.obj.try(&.type?.try(&.to_s)) || ""
+        if obj_t.starts_with?("Slice(") || obj_t.starts_with?("StaticArray(") || obj_t == "Bytes"
+          CIR::PrimOp::SliceIndexChecked
+        elsif obj_t.starts_with?("Array(") || obj_t.starts_with?("Deque(")
+          CIR::PrimOp::ArrayIndexSignedChecked
+        else
+          nil
+        end
+      else
+        nil
+      end
+    end
+
+    private def hash_default_block?(node : Crystal::Call) : Bool
+      node.name == "new" && node.block != nil && (node.obj.try(&.to_s) || "").starts_with?("Hash")
+    end
+
+    private def value_type_name?(tname : String) : Bool
+      tname.in?("Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Bool", "Float32", "Float64", "Char")
+    end
+
+    private def extract_string_annotations(type : Crystal::Type, ann_name : String) : Array(String)
+      result = [] of String
+      return result unless type.responds_to?(:all_annotations)
+      anns = type.all_annotations
+      return result unless anns
+      anns.each do |ann|
+        next unless (ann.type?.try(&.to_s) || ann.path.to_s) == ann_name
+        ann.args.each { |a| result << a.to_s.strip('"') }
+      end
+      result
+    rescue
+      result || [] of String
+    end
+
+    private def type_span(type : Crystal::Type) : CIR::Span
+      loc = type.locations.try(&.first?)
+      loc ? span_from_loc(loc) : CIR::Span.zero
+    end
+
+    private def span_from_node(node : Crystal::ASTNode) : CIR::Span
+      loc = node.location
+      loc ? span_from_loc(loc) : CIR::Span.zero
+    end
+
+    private def span_from_loc(loc : Crystal::Location) : CIR::Span
+      file = loc.filename.as?(String) || ""
+      CIR::Span.new(file, loc.line_number, loc.column_number)
+    end
+
+    private def compute_module_drift_hash(types : Array(CIR::TypeDef), funcs : Array(CIR::Function)) : String
+      digest = Digest::SHA256.new
+      digest.update("cir-v0.1\n")
+      types.each do |t|
+        digest.update("T:#{t.name}:#{t.kind}:#{t.fields.map { |f| "#{f.name}:#{f.type_name}" }.join(",")}\n")
+      end
+      funcs.each do |f|
+        digest.update("F:#{f.id}:#{f.drift_hash}\n")
+      end
+      digest.final.hexstring
+    end
+  end
+end
