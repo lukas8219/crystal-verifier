@@ -1,0 +1,8 @@
+name = "lavinmq_raft_core"
+entrypoint = "/home/antigravity/lukas8219/lavinmq/src/lavinmq.cr"
+targets = [
+  "LavinMQ::Clustering::Raft::Core",
+  "LavinMQ::Clustering::Raft::Node",
+  "LavinMQ::Clustering::Raft::Storage",
+  "LavinMQ::Clustering::Raft::Snapshot",
+]
