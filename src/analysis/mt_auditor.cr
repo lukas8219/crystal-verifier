@@ -1,0 +1,718 @@
+require "../cir"
+require "./escape_analyzer"
+
+module CrystalVerifier::Analysis
+  # Multi-threaded (-Dpreview_mt) concurrency auditor operating on CIR::Module.
+  #
+  # Emits structured CIR::Diagnostic findings with exact `file:line:column`:
+  # - `MT000_CHANNEL_ALIAS_AFTER_SEND`: unsynchronized aliasing of mutable
+  #   non-`@[Immutable]` values sent over `Channel#send` or captured in `spawn`.
+  # - `MT001_MULTIWORD_TEARING`: unsynchronized shared mutable `@ivar` with
+  #   x86_64 ABI byte size > 8 (or known multi-word types).
+  # - `MT002_COLLECTION_RACE`: unsynchronized shared `Hash`, `Deque`, or `Set`
+  #   reads, iterations, or writes.
+  # - `MT003_HIDDEN_CACHE_RACE`: hidden non-atomic stdlib caches (e.g.
+  #   `String#size` mutating `@length` on a shared `String`).
+  # - `MT004_FFI_DUPLEX_UB`: duplex sharing of `OpenSSL::SSL::Socket` across
+  #   read/write paths without a lock.
+  class MTAuditor
+    CODE_ALIAS_AFTER_SEND = "MT000_CHANNEL_ALIAS_AFTER_SEND"
+    CODE_MULTIWORD_TEAR   = "MT001_MULTIWORD_TEARING"
+    CODE_COLLECTION_RACE  = "MT002_COLLECTION_RACE"
+    CODE_HIDDEN_CACHE     = "MT003_HIDDEN_CACHE_RACE"
+    CODE_FFI_DUPLEX_UB    = "MT004_FFI_DUPLEX_UB"
+
+    KNOWN_MULTIWORD_TYPES = Set{
+      "Time::Span", "Time::Instant", "Time",
+      "Bytes", "Slice", "GC::ProfStats",
+      "UUID", "Int128", "UInt128",
+      "Tuple", "NamedTuple", "Union",
+    }
+
+    KNOWN_REF_BASES = Set{
+      "String", "Array", "Hash", "Deque", "Set", "Channel",
+      "Pointer", "Proc", "Object", "Reference", "Class",
+      "IO", "IO::Memory", "IO::FileDescriptor", "IO::Buffered",
+      "TCPSocket", "UDPSocket", "UNIXSocket", "Socket",
+      "OpenSSL::SSL::Socket", "OpenSSL::SSL::Socket::Client", "OpenSSL::SSL::Socket::Server",
+      "Mutex", "RWLock", "Fiber", "Regex", "Exception",
+    }
+
+    UNSAFE_COLLECTIONS = Set{"Hash", "Deque", "Set"}
+
+    STRING_CACHE_METHODS = Set{
+      "size", "each_char", "chars", "char_at", "codepoint_at",
+    }
+
+    SSL_READ_METHODS = Set{
+      "read", "read_byte", "read_bytes", "read_fully", "gets",
+      "receive", "peek", "read_utf8", "read_char",
+    }
+
+    SSL_WRITE_METHODS = Set{
+      "write", "write_byte", "write_bytes", "print", "puts",
+      "printf", "flush", "send", "close",
+    }
+
+    private record AccessSite,
+      owner : String,
+      ivar_name : String?,
+      var_name : String?,
+      type_name : String,
+      method_name : String,
+      function_id : String,
+      synchronized : Bool,
+      in_spawn : Bool,
+      span : CIR::Span
+
+    getter escape_result : EscapeResult?
+
+    def initialize(
+      @mod : CIR::Module,
+      extra_shared_roots : Enumerable(String) = [] of String,
+    )
+      @extra_shared_roots = extra_shared_roots.to_a
+      @types_by_name = {} of String => CIR::TypeDef
+      @mod.types.each { |td| @types_by_name[td.name] = td }
+      @diagnostics = [] of CIR::Diagnostic
+      @seen_diags = Set(Tuple(String, String, Int32, Int32, String)).new
+      @escape_result = nil
+    end
+
+    def audit : Array(CIR::Diagnostic)
+      @diagnostics = [] of CIR::Diagnostic
+      @seen_diags = Set(Tuple(String, String, Int32, Int32, String)).new
+
+      analyzer = EscapeAnalyzer.new(@mod, extra_shared_roots: @extra_shared_roots)
+      escape = analyzer.analyze
+      @escape_result = escape
+
+      emit_channel_alias_diagnostics(escape)
+      audit_multiword_tearing(escape)
+      audit_function_races(escape)
+
+      @diagnostics.sort_by { |d| {d.span.file, d.span.line, d.span.column, d.code, d.message} }
+    end
+
+    # Accurate Crystal 1.22.3 x86_64 ABI size in bytes.
+    def self.abi_size_of(
+      type_name : String,
+      types : Hash(String, CIR::TypeDef)? = nil,
+    ) : Int32
+      layout_of(type_name, types, Set(String).new)[0]
+    end
+
+    def abi_size_of(type_name : String) : Int32
+      MTAuditor.abi_size_of(type_name, @types_by_name)
+    end
+
+    # Returns {byte_size, alignment} for a Crystal type on x86_64 Linux.
+    def self.layout_of(
+      type_name : String,
+      types : Hash(String, CIR::TypeDef)? = nil,
+      visited : Set(String) = Set(String).new,
+    ) : Tuple(Int32, Int32)
+      t = type_name.strip
+      return {8, 8} if t.empty? || t == "Unknown"
+
+      # Handle unions and nilables (including `T?` and `(A | B)`).
+      members = EscapeAnalyzer.unwrap_union_members(t)
+      if members.size > 1
+        return union_layout(members, types, visited)
+      end
+
+      single = members.first
+      # Exact primitive sizes (empirically verified against Crystal 1.22.3 x86_64)
+      case single
+      when "Nil", "Void", "NoReturn"
+        return {0, 1}
+      when "Bool", "Int8", "UInt8"
+        return {1, 1}
+      when "Int16", "UInt16"
+        return {2, 2}
+      when "Int32", "UInt32", "Float32", "Char", "Symbol"
+        return {4, 4}
+      when "Int64", "UInt64", "Float64", "SizeT", "SSizeT"
+        return {8, 8}
+      when "Int128", "UInt128"
+        return {16, 16}
+      when "Time::Span", "Time::Instant", "UUID"
+        return {16, 8}
+      when "Time"
+        return {24, 8}
+      when "Bytes"
+        return {16, 8}
+      when "GC::ProfStats"
+        return {96, 8}
+      when "Tuple", "NamedTuple", "Union"
+        # Unparameterized multi-word descriptor
+        return {16, 8}
+      end
+
+      base = EscapeAnalyzer.base_type_name(single)
+      return {16, 8} if base == "Slice"
+      return {8, 8} if KNOWN_REF_BASES.includes?(base)
+
+      if single.includes?('(') && single.ends_with?(')')
+        inner = single[(base.size + 1)...-1]
+        args = EscapeAnalyzer.split_top_level(inner, ',')
+        case base
+        when "Tuple"
+          return struct_layout(args.map { |a| layout_of(a, types, visited) })
+        when "NamedTuple"
+          return struct_layout(args.map { |a| layout_of(a.split(':', 2).last.strip, types, visited) })
+        when "StaticArray"
+          if args.size == 2 && (count = args[1].strip.to_i?)
+            elem_sz, elem_al = layout_of(args[0], types, visited)
+            return {elem_sz * count, elem_al}
+          end
+        when "Range"
+          if args.size == 2
+            return struct_layout([
+              layout_of(args[0], types, visited),
+              layout_of(args[1], types, visited),
+              {1, 1}, # @exclusive : Bool
+            ])
+          end
+          return {24, 8}
+        end
+      end
+
+      if base == "Range"
+        return {24, 8}
+      end
+
+      if types && (td = types[single]? || types[base]?)
+        if bs = td.byte_size
+          align = bs >= 8 ? 8 : (bs >= 4 ? 4 : (bs >= 2 ? 2 : 1))
+          return {bs, align}
+        end
+        case td.kind
+        when CIR::TypeKind::Class, CIR::TypeKind::Module
+          return {8, 8}
+        when CIR::TypeKind::Enum
+          return {4, 4}
+        when CIR::TypeKind::Union
+          if td.variants.size > 1
+            return union_layout(td.variants, types, visited)
+          end
+          return {16, 8}
+        when CIR::TypeKind::Struct
+          if visited.includes?(td.name)
+            return {8, 8}
+          end
+          next_visited = visited.dup
+          next_visited << td.name
+          field_layouts = td.fields.map do |f|
+            if fbs = f.byte_size
+              fal = fbs >= 8 ? 8 : (fbs >= 4 ? 4 : (fbs >= 2 ? 2 : 1))
+              {fbs, fal}
+            else
+              layout_of(f.type_name, types, next_visited)
+            end
+          end
+          return struct_layout(field_layouts)
+        end
+      end
+
+      # Default for unknown types: pointer-sized reference (8 bytes on x86_64)
+      {8, 8}
+    end
+
+    private def self.union_layout(
+      members : Array(String),
+      types : Hash(String, CIR::TypeDef)?,
+      visited : Set(String),
+    ) : Tuple(Int32, Int32)
+      non_nil = members.reject { |m| m == "Nil" }
+      return {0, 1} if non_nil.empty?
+
+      all_refs = non_nil.all? { |m| reference_type?(m, types) }
+      if all_refs
+        # Crystal uses tagged pointers / null-pointer optimization on x86_64.
+        return {8, 8}
+      end
+
+      # Value/mixed unions in Crystal 1.22.3 x86_64:
+      # 8-byte aligned header slot + max member payload rounded up to 8 bytes.
+      max_size = 0
+      non_nil.each do |m|
+        sz, _ = layout_of(m, types, visited)
+        max_size = sz if sz > max_size
+      end
+      payload = round_up(max_size, 8)
+      {8 + payload, 8}
+    end
+
+    private def self.struct_layout(fields : Array(Tuple(Int32, Int32))) : Tuple(Int32, Int32)
+      return {0, 1} if fields.empty?
+      offset = 0
+      max_align = 1
+      fields.each do |sz, al|
+        al = 1 if al <= 0
+        max_align = al if al > max_align
+        offset = round_up(offset, al)
+        offset += sz
+      end
+      {round_up(offset, max_align), max_align}
+    end
+
+    private def self.round_up(value : Int32, align : Int32) : Int32
+      return value if align <= 1
+      rem = value % align
+      rem == 0 ? value : value + (align - rem)
+    end
+
+    private def self.reference_type?(
+      type_name : String,
+      types : Hash(String, CIR::TypeDef)?,
+    ) : Bool
+      t = type_name.strip
+      return false if EscapeAnalyzer::PRIMITIVE_VALUE_TYPES.includes?(t)
+      return false if KNOWN_MULTIWORD_TYPES.includes?(t)
+      base = EscapeAnalyzer.base_type_name(t)
+      return false if EscapeAnalyzer::PRIMITIVE_VALUE_TYPES.includes?(base)
+      return false if KNOWN_MULTIWORD_TYPES.includes?(base)
+      return true if KNOWN_REF_BASES.includes?(base)
+
+      if types && (td = types[t]? || types[base]?)
+        return td.kind == CIR::TypeKind::Class || td.kind == CIR::TypeKind::Module
+      end
+
+      false
+    end
+
+    # MT000: Channel / spawn alias after send
+    private def emit_channel_alias_diagnostics(escape : EscapeResult) : Nil
+      escape.alias_after_send.each do |finding|
+        add_diagnostic(
+          code: CODE_ALIAS_AFTER_SEND,
+          severity: "error",
+          message: finding.message,
+          span: finding.use_span,
+        )
+      end
+    end
+
+    # MT001: Multi-word tearing on unsynchronized shared mutable @ivars
+    private def audit_multiword_tearing(escape : EscapeResult) : Nil
+      @mod.types.each do |td|
+        next unless escape.shared_type?(td.name)
+        next if td.immutable || td.annotations.includes?("Immutable")
+
+        td.fields.each do |field|
+          next if field.immutable
+          next unless escape.shared_ivar?(td.name, field.name)
+
+          size = field.byte_size || abi_size_of(field.type_name)
+          next unless multi_word_risk?(field.type_name, size)
+
+          # Check if all accesses are properly synchronized by a lock.
+          if ivar_fully_synchronized?(td.name, field)
+            next
+          end
+
+          span = field.span || td.span
+          guard_hint = if g = field.guarded_by
+                         " (declared guarded_by #{g}, but accessed without holding #{g})"
+                       else
+                         ""
+                       end
+          add_diagnostic(
+            code: CODE_MULTIWORD_TEAR,
+            severity: "error",
+            message: "unsynchronized shared mutable ivar #{td.name}##{field.name} : #{field.type_name} (#{size} bytes > 8) may tear under -Dpreview_mt#{guard_hint}",
+            span: span,
+          )
+        end
+      end
+    end
+
+    private def multi_word_risk?(type_name : String, byte_size : Int32) : Bool
+      return true if byte_size > 8
+      t = type_name.strip
+      base = EscapeAnalyzer.base_type_name(t)
+      # Unparameterized Tuple / NamedTuple / Union or Slice / Bytes / Time::Span / GC::ProfStats
+      if t == "Tuple" || t == "NamedTuple" || t == "Union"
+        return true
+      end
+      if KNOWN_MULTIWORD_TYPES.includes?(base) && base != "Tuple" && base != "NamedTuple" && base != "Union"
+        return true
+      end
+      false
+    end
+
+    private def ivar_fully_synchronized?(owner : String, field : CIR::Field) : Bool
+      norm = EscapeAnalyzer.normalize_ivar(field.name)
+      total_accesses = 0
+      unsync_accesses = 0
+
+      @mod.functions.each do |fn|
+        next unless fn.owner == owner
+        next if fn.name == "initialize"
+        counts = {0, 0}
+        t, u = count_ivar_accesses(fn.body, norm, field.guarded_by, [] of String, counts)
+        total_accesses += t
+        unsync_accesses += u
+      end
+
+      if field.guarded_by
+        # Declared guarded_by protects the field unless an unsynchronized access exists.
+        return unsync_accesses == 0
+      end
+
+      # Without guarded_by, consider synchronized only if there is at least one
+      # access and every single access occurs inside a sync block.
+      total_accesses > 0 && unsync_accesses == 0
+    end
+
+    private def count_ivar_accesses(
+      stmts : Array(CIR::Stmt),
+      target_ivar : String,
+      required_lock : String?,
+      active_locks : Array(String),
+      counts : Tuple(Int32, Int32),
+    ) : Tuple(Int32, Int32)
+      total, unsync = counts
+      stmts.each do |stmt|
+        if stmt.kind == "sync"
+          lock = stmt.lock_name || "@lock"
+          total, unsync = count_ivar_accesses(stmt.body, target_ivar, required_lock, active_locks + [lock], {total, unsync})
+          next
+        end
+
+        is_sync = lock_satisfied?(required_lock, active_locks)
+        if t = stmt.target
+          if EscapeAnalyzer.normalize_ivar(t) == target_ivar
+            total += 1
+            unsync += 1 unless is_sync
+          end
+        end
+        if cond = stmt.cond
+          total, unsync = count_ivar_accesses_expr(cond, target_ivar, required_lock, active_locks, {total, unsync})
+        end
+        if expr = stmt.expr
+          total, unsync = count_ivar_accesses_expr(expr, target_ivar, required_lock, active_locks, {total, unsync})
+        end
+        total, unsync = count_ivar_accesses(stmt.body, target_ivar, required_lock, active_locks, {total, unsync})
+        total, unsync = count_ivar_accesses(stmt.else_body, target_ivar, required_lock, active_locks, {total, unsync})
+        total, unsync = count_ivar_accesses(stmt.ensure_body, target_ivar, required_lock, active_locks, {total, unsync})
+      end
+      {total, unsync}
+    end
+
+    private def count_ivar_accesses_expr(
+      expr : CIR::Expr,
+      target_ivar : String,
+      required_lock : String?,
+      active_locks : Array(String),
+      counts : Tuple(Int32, Int32),
+    ) : Tuple(Int32, Int32)
+      total, unsync = counts
+      is_sync = lock_satisfied?(required_lock, active_locks)
+      if expr.kind == "ivar" && (name = expr.name)
+        if EscapeAnalyzer.normalize_ivar(name) == target_ivar
+          total += 1
+          unsync += 1 unless is_sync
+        end
+      end
+      if target = expr.target
+        total, unsync = count_ivar_accesses_expr(target, target_ivar, required_lock, active_locks, {total, unsync})
+      end
+      expr.args.each do |arg|
+        total, unsync = count_ivar_accesses_expr(arg, target_ivar, required_lock, active_locks, {total, unsync})
+      end
+      if block = expr.inlined_block
+        total, unsync = count_ivar_accesses(block, target_ivar, required_lock, active_locks, {total, unsync})
+      end
+      {total, unsync}
+    end
+
+    # MT002 (Collection race), MT003 (Hidden String cache race), MT004 (SSL duplex UB)
+    private def audit_function_races(escape : EscapeResult) : Nil
+      ssl_accesses = {} of String => Array(AccessSite)
+
+      @mod.functions.each do |fn|
+        next if fn.name == "initialize"
+        var_types = collect_fn_var_types(fn)
+        walk_race_stmts(fn, fn.body, var_types, escape, [] of String, in_spawn: false, ssl_accesses: ssl_accesses)
+      end
+
+      emit_ssl_duplex_diagnostics(ssl_accesses)
+    end
+
+    private def walk_race_stmts(
+      fn : CIR::Function,
+      stmts : Array(CIR::Stmt),
+      var_types : Hash(String, String),
+      escape : EscapeResult,
+      active_locks : Array(String),
+      in_spawn : Bool,
+      ssl_accesses : Hash(String, Array(AccessSite)),
+    ) : Nil
+      stmts.each do |stmt|
+        case stmt.kind
+        when "sync"
+          lock = stmt.lock_name || "@lock"
+          walk_race_stmts(fn, stmt.body, var_types, escape, active_locks + [lock], in_spawn: in_spawn, ssl_accesses: ssl_accesses)
+          next
+        when "spawn"
+          walk_race_stmts(fn, stmt.body, var_types, escape, active_locks, in_spawn: true, ssl_accesses: ssl_accesses)
+          next
+        end
+
+        if cond = stmt.cond
+          walk_race_expr(fn, cond, var_types, escape, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
+        end
+        if expr = stmt.expr
+          walk_race_expr(fn, expr, var_types, escape, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
+        end
+        walk_race_stmts(fn, stmt.body, var_types, escape, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
+        walk_race_stmts(fn, stmt.else_body, var_types, escape, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
+        walk_race_stmts(fn, stmt.ensure_body, var_types, escape, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
+      end
+    end
+
+    private def walk_race_expr(
+      fn : CIR::Function,
+      expr : CIR::Expr,
+      var_types : Hash(String, String),
+      escape : EscapeResult,
+      active_locks : Array(String),
+      in_spawn : Bool,
+      ssl_accesses : Hash(String, Array(AccessSite)),
+    ) : Nil
+      is_spawn = expr.kind == "call" && expr.name == "spawn"
+
+      if target = expr.target
+        method_name = expr.name || ""
+        if expr.kind == "call" || expr.kind == "prim"
+          check_receiver_race(fn, target, method_name, expr.span, var_types, escape, active_locks, in_spawn, ssl_accesses)
+        end
+        walk_race_expr(fn, target, var_types, escape, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
+      end
+
+      expr.args.each do |arg|
+        walk_race_expr(fn, arg, var_types, escape, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
+      end
+
+      if block = expr.inlined_block
+        walk_race_stmts(fn, block, var_types, escape, active_locks, in_spawn: in_spawn || is_spawn, ssl_accesses: ssl_accesses)
+      end
+    end
+
+    private def check_receiver_race(
+      fn : CIR::Function,
+      target : CIR::Expr,
+      method_name : String,
+      call_span : CIR::Span,
+      var_types : Hash(String, String),
+      escape : EscapeResult,
+      active_locks : Array(String),
+      in_spawn : Bool,
+      ssl_accesses : Hash(String, Array(AccessSite)),
+    ) : Nil
+      return if method_name.empty? || method_name == "new"
+
+      recv_info = resolve_shared_receiver(fn, target, var_types, escape, in_spawn)
+      return unless recv_info
+
+      recv_key, recv_type, required_lock = recv_info
+      base = EscapeAnalyzer.base_type_name(recv_type)
+      is_sync = lock_satisfied?(required_lock, active_locks)
+
+      # MT002: Unsynchronized shared Hash, Deque, or Set read/iteration/write
+      if UNSAFE_COLLECTIONS.includes?(base)
+        unless is_sync
+          guard_hint = required_lock ? " without holding #{required_lock}" : " without a lock"
+          add_diagnostic(
+            code: CODE_COLLECTION_RACE,
+            severity: "error",
+            message: "unsynchronized #{base}##{method_name} on shared #{recv_key}#{guard_hint} (data race under -Dpreview_mt)",
+            span: call_span,
+          )
+        end
+      end
+
+      # MT003: Hidden non-atomic stdlib cache (e.g. String#size mutating @length)
+      if base == "String" && STRING_CACHE_METHODS.includes?(method_name)
+        unless is_sync
+          add_diagnostic(
+            code: CODE_HIDDEN_CACHE,
+            severity: "warning",
+            message: "String##{method_name} lazily mutates hidden non-atomic @length cache on shared #{recv_key} under -Dpreview_mt",
+            span: call_span,
+          )
+        end
+      end
+
+      # MT004: Record OpenSSL::SSL::Socket reads and writes for duplex audit
+      if ssl_socket_type?(recv_type) && (SSL_READ_METHODS.includes?(method_name) || SSL_WRITE_METHODS.includes?(method_name))
+        site = AccessSite.new(
+          owner: fn.owner,
+          ivar_name: target.kind == "ivar" ? target.name : nil,
+          var_name: target.kind == "var" ? target.name : nil,
+          type_name: recv_type,
+          method_name: method_name,
+          function_id: fn.id,
+          synchronized: is_sync,
+          in_spawn: in_spawn,
+          span: call_span,
+        )
+        (ssl_accesses[recv_key] ||= [] of AccessSite) << site
+      end
+    end
+
+    private def emit_ssl_duplex_diagnostics(ssl_accesses : Hash(String, Array(AccessSite))) : Nil
+      ssl_accesses.each do |recv_key, sites|
+        reads = sites.select { |s| SSL_READ_METHODS.includes?(s.method_name) }
+        writes = sites.select { |s| SSL_WRITE_METHODS.includes?(s.method_name) }
+        next if reads.empty? || writes.empty?
+
+        unsync_reads = reads.reject(&.synchronized)
+        unsync_writes = writes.reject(&.synchronized)
+        next if unsync_reads.empty? && unsync_writes.empty?
+
+        # Duplex UB exists when at least one side is unsynchronized on a shared
+        # OpenSSL::SSL::Socket across reads and writes.
+        offenders = unsync_reads + unsync_writes
+        offenders.each do |site|
+          kind = SSL_READ_METHODS.includes?(site.method_name) ? "read" : "write"
+          add_diagnostic(
+            code: CODE_FFI_DUPLEX_UB,
+            severity: "error",
+            message: "unsynchronized duplex #{kind} (#{site.method_name}) on shared OpenSSL::SSL::Socket #{recv_key} across concurrent paths causes FFI UB; guard both reads and writes with a mutex",
+            span: site.span,
+          )
+        end
+      end
+    end
+
+    # Resolves whether `target` refers to a Shared receiver (ivar, cvar, global,
+    # escaped local, or local alias of a shared ivar). Returns
+    # `{display_key, type_name, required_lock}` or `nil` if FiberLocal.
+    private def resolve_shared_receiver(
+      fn : CIR::Function,
+      target : CIR::Expr,
+      var_types : Hash(String, String),
+      escape : EscapeResult,
+      in_spawn : Bool,
+    ) : Tuple(String, String, String?)?
+      case target.kind
+      when "ivar"
+        name = target.name || return nil
+        norm = EscapeAnalyzer.normalize_ivar(name)
+        is_shared = escape.shared_ivar?(fn.owner, norm) || in_spawn
+        return nil unless is_shared
+
+        field = find_field(fn.owner, norm)
+        tname = resolve_type(target.type_name, field.try(&.type_name) || var_types[norm]?)
+        key = EscapeAnalyzer.ivar_key(fn.owner, norm)
+        return {key, tname, field.try(&.guarded_by)}
+      when "var"
+        name = target.name || return nil
+        if ivar_key = escape.shared_ivar_alias?(fn.id, name)
+          owner, iname = split_ivar_key(ivar_key)
+          field = find_field(owner, iname)
+          tname = resolve_type(target.type_name, field.try(&.type_name) || var_types[name]?)
+          return {ivar_key, tname, field.try(&.guarded_by)}
+        end
+        if escape.escaped_local?(fn.id, name)
+          tname = resolve_type(target.type_name, var_types[name]?)
+          return {"#{fn.id}:#{name}", tname, nil}
+        end
+        nil
+      when "cvar", "global"
+        name = target.name || target.kind
+        tname = resolve_type(target.type_name, var_types[name]?)
+        return {name, tname, nil}
+      else
+        if name = target.name
+          if name.starts_with?("@@") || name.starts_with?('$')
+            tname = resolve_type(target.type_name, var_types[name]?)
+            return {name, tname, nil}
+          end
+        end
+        nil
+      end
+    end
+
+    private def ssl_socket_type?(type_name : String) : Bool
+      EscapeAnalyzer.unwrap_union_members(type_name).any? do |m|
+        base = EscapeAnalyzer.base_type_name(m)
+        base == "OpenSSL::SSL::Socket" || base.starts_with?("OpenSSL::SSL::Socket::")
+      end
+    end
+
+    private def lock_satisfied?(required_lock : String?, active_locks : Array(String)) : Bool
+      return false if active_locks.empty?
+      if req = required_lock
+        active_locks.includes?(req)
+      else
+        true
+      end
+    end
+
+    private def collect_fn_var_types(fn : CIR::Function) : Hash(String, String)
+      types = {} of String => String
+      fn.params.each do |p|
+        types[p.name] = p.type_name unless p.type_name.empty? || p.type_name == "Unknown"
+      end
+      if td = @types_by_name[fn.owner]?
+        td.fields.each do |f|
+          types[EscapeAnalyzer.normalize_ivar(f.name)] = f.type_name unless f.type_name.empty? || f.type_name == "Unknown"
+        end
+      end
+      scan_fn_var_types(fn.body, types)
+      types
+    end
+
+    private def scan_fn_var_types(stmts : Array(CIR::Stmt), types : Hash(String, String)) : Nil
+      stmts.each do |stmt|
+        if (target = stmt.target) && (expr = stmt.expr)
+          if !expr.type_name.empty? && expr.type_name != "Unknown"
+            types[target] ||= expr.type_name
+          end
+        end
+        scan_fn_var_types(stmt.body, types)
+        scan_fn_var_types(stmt.else_body, types)
+        scan_fn_var_types(stmt.ensure_body, types)
+      end
+    end
+
+    private def resolve_type(primary : String, fallback : String?) : String
+      if !primary.empty? && primary != "Unknown"
+        primary
+      else
+        fallback || primary
+      end
+    end
+
+    private def find_field(owner : String, ivar_name : String) : CIR::Field?
+      td = @types_by_name[owner]?
+      return nil unless td
+      norm = EscapeAnalyzer.normalize_ivar(ivar_name)
+      td.fields.find { |f| EscapeAnalyzer.normalize_ivar(f.name) == norm }
+    end
+
+    private def split_ivar_key(key : String) : Tuple(String, String)
+      if idx = key.index('#')
+        {key[0...idx], key[(idx + 1)..]}
+      else
+        {"", key}
+      end
+    end
+
+    private def add_diagnostic(code : String, severity : String, message : String, span : CIR::Span) : Nil
+      key = {code, span.file, span.line, span.column, message}
+      return if @seen_diags.includes?(key)
+      @seen_diags << key
+      @diagnostics << CIR::Diagnostic.new(
+        code: code,
+        severity: severity,
+        message: message,
+        span: span,
+      )
+    end
+  end
+end
