@@ -1,0 +1,160 @@
+require "json"
+
+module CrystalVerifier::Frontend
+  # External target manifest (TOML or JSON) allowing verification of repositories
+  # like LavinMQ without modifying their source files.
+  class Manifest
+    include JSON::Serializable
+
+    property name : String
+    property entrypoint : String
+    property targets : Array(String)
+    property guarded_by : Hash(String, String)
+    property immutables : Array(String)
+    property invariants : Hash(String, Array(String))
+    property audit_all_classes : Bool
+
+    def initialize(
+      @name : String = "default",
+      @entrypoint : String = "",
+      @targets : Array(String) = [] of String,
+      @guarded_by : Hash(String, String) = {} of String => String,
+      @immutables : Array(String) = [] of String,
+      @invariants : Hash(String, Array(String)) = {} of String => Array(String),
+      @audit_all_classes : Bool = false,
+    )
+    end
+
+    def self.load(path : String) : Manifest
+      content = File.read(path)
+      if path.ends_with?(".json")
+        Manifest.from_json(content)
+      else
+        parse_toml(content)
+      end
+    end
+
+    # Minimal TOML parser supporting sections, string arrays, booleans, and quoted strings.
+    def self.parse_toml(content : String) : Manifest
+      manifest = Manifest.new
+      section = ""
+      content.each_line do |raw_line|
+        line = strip_comment(raw_line).strip
+        next if line.empty?
+
+        if line.starts_with?('[') && line.ends_with?(']')
+          section = line[1...-1].strip
+          next
+        end
+
+        eq_idx = line.index('=')
+        next unless eq_idx
+        key = line[0...eq_idx].strip.strip('"')
+        val = line[(eq_idx + 1)..].strip
+
+        case section
+        when ""
+          case key
+          when "name"              then manifest.name = unquote(val)
+          when "entrypoint"        then manifest.entrypoint = unquote(val)
+          when "targets"           then manifest.targets = parse_string_array(val)
+          when "immutables"        then manifest.immutables = parse_string_array(val)
+          when "audit_all_classes" then manifest.audit_all_classes = (val == "true")
+          end
+        when "guarded_by"
+          manifest.guarded_by[key] = unquote(val)
+        when "invariants"
+          manifest.invariants[key] = parse_string_array(val)
+        end
+      end
+      manifest
+    end
+
+    def matches_target?(full_type_name : String, def_name : String? = nil) : Bool
+      return true if @targets.empty? && @audit_all_classes
+      return false if @targets.empty?
+      base_type = full_type_name.includes?('(') ? full_type_name.split('(', 2).first : full_type_name
+      qualified = def_name ? "#{base_type}##{def_name}" : base_type
+      full_qualified = def_name ? "#{full_type_name}##{def_name}" : full_type_name
+      @targets.any? do |pattern|
+        if pattern.ends_with?('*')
+          prefix = pattern[0...-1]
+          full_type_name.starts_with?(prefix) || base_type.starts_with?(prefix) || qualified.starts_with?(prefix)
+        else
+          full_type_name == pattern ||
+            base_type == pattern ||
+            qualified == pattern ||
+            full_qualified == pattern ||
+            qualified.starts_with?("#{pattern}#") ||
+            base_type.starts_with?("#{pattern}::")
+        end
+      end
+    end
+
+    private def self.strip_comment(line : String) : String
+      in_quote = false
+      escaped = false
+      String.build do |io|
+        line.each_char do |ch|
+          if escaped
+            io << ch
+            escaped = false
+          elsif ch == '\\' && in_quote
+            io << ch
+            escaped = true
+          elsif ch == '"'
+            in_quote = !in_quote
+            io << ch
+          elsif ch == '#' && !in_quote
+            break
+          else
+            io << ch
+          end
+        end
+      end
+    end
+
+    private def self.unquote(val : String) : String
+      v = val.strip
+      if v.size >= 2 && v.starts_with?('"') && v.ends_with?('"')
+        v[1...-1].gsub("\\\"", "\"").gsub("\\\\", "\\")
+      elsif v.size >= 2 && v.starts_with?('\'') && v.ends_with?('\'')
+        v[1...-1]
+      else
+        v
+      end
+    end
+
+    private def self.parse_string_array(val : String) : Array(String)
+      v = val.strip
+      return [] of String unless v.starts_with?('[') && v.ends_with?(']')
+      inner = v[1...-1].strip
+      return [] of String if inner.empty?
+      items = [] of String
+      current = String::Builder.new
+      in_quote = false
+      escaped = false
+      inner.each_char do |ch|
+        if escaped
+          current << ch
+          escaped = false
+        elsif ch == '\\' && in_quote
+          current << ch
+          escaped = true
+        elsif ch == '"'
+          in_quote = !in_quote
+          current << ch
+        elsif ch == ',' && !in_quote
+          token = current.to_s.strip
+          items << unquote(token) unless token.empty?
+          current = String::Builder.new
+        else
+          current << ch
+        end
+      end
+      last = current.to_s.strip
+      items << unquote(last) unless last.empty?
+      items
+    end
+  end
+end
