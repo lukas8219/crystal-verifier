@@ -1,0 +1,15 @@
+{"version": "1.1.0",
+ "packagesDir": ".lake/packages",
+ "packages":
+ [{"url": "https://github.com/leanprover/lean4checker.git",
+   "type": "git",
+   "subDir": null,
+   "scope": "",
+   "rev": "803320ef4a0948d44e56927b2d1c60c3e8c6e4e4",
+   "name": "lean4checker",
+   "manifestFile": "lake-manifest.json",
+   "inputRev": "v4.16.0",
+   "inherited": false,
+   "configFile": "lakefile.toml"}],
+ "name": "CrystalVerifier",
+ "lakeDir": ".lake"}
