@@ -1,4 +1,5 @@
 import CrystalPrelude
+import CrystalStd
 
 namespace CrystalVerifier.Conformance
 
@@ -107,6 +108,35 @@ def evalLine (line : String) : String :=
       | .ok (some v) => formatOutcome (.ok (toString v))
       | .ok none     => formatOutcome (.ok "null")
       | .error e     => formatOutcome (.error e)
+    | ["arr_neg", idx] =>
+      let a := CrystalArray.ofList [10, 20, 30]
+      match a.get (idx.toInt!) with
+      | .ok v    => formatOutcome (.ok (toString v))
+      | .error e => formatOutcome (.error e)
+    | ["deque_neg", idx] =>
+      let d := CrystalDeque.ofList [100, 200, 300]
+      match d.get (idx.toInt!) with
+      | .ok v    => formatOutcome (.ok (toString v))
+      | .error e => formatOutcome (.error e)
+    | ["hash_inplace_order"] =>
+      let h := (((CrystalHash.empty : CrystalHash String Int).set "a" 1).set "b" 2).set "a" 99
+      match h.shift? with
+      | some ((k, v), h') => formatOutcome (.ok ("\"" ++ k ++ ":" ++ toString v ++ ":" ++ String.intercalate "," h'.keys ++ "\""))
+      | none              => formatOutcome (.ok "null")
+    | ["hash_del_reinsert"] =>
+      let h := ((((CrystalHash.empty : CrystalHash String Int).set "a" 1).set "b" 2).delete "a").set "a" 3
+      formatOutcome (.ok ("\"" ++ String.intercalate "," h.keys ++ "\""))
+    | ["str_raw_eq", b1, b2] =>
+      let s1 := CrystalString.ofBytes [b1.toNat!.toUInt8]
+      let s2 := CrystalString.ofBytes [b2.toNat!.toUInt8]
+      fmtBool (s1 == s2)
+    | ["ensure_raise"] =>
+      let act : ExceptT CrystalExn (StateM Bool) Nat := throw .argumentError
+      let fin : ExceptT CrystalExn (StateM Bool) Unit := do set true
+      let (res, ran) := (tryFinallyState act fin).run false
+      match res with
+      | .error e => formatOutcome (.ok ("\"" ++ e.className ++ ":" ++ (if ran then "true" else "false") ++ "\""))
+      | .ok v    => formatOutcome (.ok (toString v))
     | _ =>
       formatOutcome (.error (.userExn "UnknownVector"))
 
