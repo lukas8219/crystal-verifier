@@ -1,6 +1,6 @@
 name = "CrystalVerifier"
 version = "0.1.0"
-defaultTargets = ["CrystalPrelude", "CrystalStd", "CrystalVC", "LavinMQ", "conformance_runner"]
+defaultTargets = ["CrystalPrelude", "CrystalStd", "CrystalVC", "CrystalCSL", "LavinMQ", "conformance_runner"]
 
 [[require]]
 name = "lean4checker"
