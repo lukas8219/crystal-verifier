@@ -1,0 +1,30 @@
+name = "CrystalVerifier"
+version = "0.1.0"
+defaultTargets = ["CrystalPrelude", "conformance_runner"]
+
+[[require]]
+name = "lean4checker"
+git = "https://github.com/leanprover/lean4checker.git"
+rev = "v4.16.0"
+
+[[lean_lib]]
+name = "CrystalPrelude"
+
+[[lean_lib]]
+name = "CrystalStd"
+
+[[lean_lib]]
+name = "CrystalVC"
+
+[[lean_lib]]
+name = "CrystalCSL"
+
+[[lean_lib]]
+name = "CrystalStorage"
+
+[[lean_lib]]
+name = "LavinMQ"
+
+[[lean_exe]]
+name = "conformance_runner"
+root = "ConformanceRunner"

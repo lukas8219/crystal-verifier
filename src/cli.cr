@@ -1,6 +1,7 @@
 require "option_parser"
 require "./cir"
 require "./frontend"
+require "./conformance/runner"
 
 module CrystalVerifier::CLI
   def self.run(args : Array(String)) : Int32
@@ -14,6 +15,8 @@ module CrystalVerifier::CLI
     case cmd
     when "extract"
       run_extract(rest)
+    when "conformance"
+      run_conformance(rest)
     when "version", "--version", "-v"
       puts "crystal-verifier 0.1.0 (crystal #{Crystal::VERSION})"
       0
@@ -28,8 +31,22 @@ module CrystalVerifier::CLI
     puts <<-USAGE
       Usage:
         crystal-verifier extract <entrypoint.cr> [--manifest <file.toml>] [--crystal-path <path>] [--output <out.cir.json>]
+        crystal-verifier conformance [--all]
         crystal-verifier version
       USAGE
+  end
+
+  private def self.run_conformance(args : Array(String)) : Int32
+    runner = CrystalVerifier::Conformance::Runner.new
+    report = runner.run
+    puts report.to_pretty_json
+    if report.failed > 0
+      STDERR.puts "Conformance FAILED: #{report.failed}/#{report.total} mismatches"
+      1
+    else
+      puts "Conformance PASS: #{report.passed}/#{report.total} vectors matched (0% drift)"
+      0
+    end
   end
 
   private def self.run_extract(args : Array(String)) : Int32
