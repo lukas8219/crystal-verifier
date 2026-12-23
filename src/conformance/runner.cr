@@ -134,6 +134,15 @@ module CrystalVerifier::Conformance
         "str_raw_eq|255|254",
         "str_raw_eq|255|255",
         "ensure_raise",
+        # M2 #16: SimCluster Raft quorum & match_index clamping trace vectors
+        "raft_quorum|1",
+        "raft_quorum|2",
+        "raft_quorum|3",
+        "raft_quorum|5",
+        "raft_next_idx_buggy|5",
+        "raft_next_idx_buggy|9223372036854775807",
+        "raft_next_idx_fixed|15|5",
+        "raft_next_idx_fixed|9223372036854775807|5",
       ]
     end
 
@@ -321,6 +330,15 @@ module CrystalVerifier::Conformance
               ex_name = ex.class.name
             end
             puts fmt_ok("\\"" + ex_name + ":" + ran.to_s + "\\"")
+          when "raft_quorum"
+            puts fmt_ok((parts[1].to_i32 // 2 + 1).to_s)
+          when "raft_next_idx_buggy"
+            puts fmt_ok((parts[1].to_i64 + 1).to_s)
+          when "raft_next_idx_fixed"
+            m = parts[1].to_i64
+            last = parts[2].to_i64
+            clamped = m > last ? last : m
+            puts fmt_ok((clamped + 1).to_s)
           else
             raise "UnknownVector"
           end

@@ -1,5 +1,6 @@
 import CrystalPrelude
 import CrystalStd
+import LavinMQ
 
 namespace CrystalVerifier.Conformance
 
@@ -137,6 +138,13 @@ def evalLine (line : String) : String :=
       match res with
       | .error e => formatOutcome (.ok ("\"" ++ e.className ++ ":" ++ (if ran then "true" else "false") ++ "\""))
       | .ok v    => formatOutcome (.ok (toString v))
+    | ["raft_quorum", n] =>
+      let voters := List.range (n.toNat!)
+      formatOutcome (.ok (toString (CrystalVerifier.LavinMQ.Raft.quorum voters)))
+    | ["raft_next_idx_buggy", m] =>
+      fmtBvU (CrystalVerifier.LavinMQ.Raft.computeNextIndexBuggy (BitVec.ofInt 64 (m.toInt!)))
+    | ["raft_next_idx_fixed", m, last] =>
+      fmtBvU (CrystalVerifier.LavinMQ.Raft.computeNextIndexFixed (BitVec.ofInt 64 (m.toInt!)) (BitVec.ofInt 64 (last.toInt!)))
     | _ =>
       formatOutcome (.error (.userExn "UnknownVector"))
 
