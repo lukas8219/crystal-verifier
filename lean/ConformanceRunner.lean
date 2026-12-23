@@ -145,6 +145,17 @@ def evalLine (line : String) : String :=
       fmtBvU (CrystalVerifier.LavinMQ.Raft.computeNextIndexBuggy (BitVec.ofInt 64 (m.toInt!)))
     | ["raft_next_idx_fixed", m, last] =>
       fmtBvU (CrystalVerifier.LavinMQ.Raft.computeNextIndexFixed (BitVec.ofInt 64 (m.toInt!)) (BitVec.ofInt 64 (last.toInt!)))
+    | ["v4_u64_le_rt", n] =>
+      let bs := CrystalVerifier.LavinMQ.Storage.encodeU64LE (n.toNat!)
+      match bs with
+      | [b0, b1, b2, b3, b4, b5, b6, b7] =>
+        formatOutcome (.ok (toString (CrystalVerifier.LavinMQ.Storage.decodeU64LE b0 b1 b2 b3 b4 b5 b6 b7)))
+      | _ => formatOutcome (.error (.userExn "BadLen"))
+    | ["repl_already_synced", baseStr, offStr, lenStr] =>
+      let base : Option Nat := if baseStr == "none" then none else some (baseStr.toNat!)
+      let (skip, nextBase) := CrystalVerifier.LavinMQ.Storage.alreadySynced base (offStr.toNat!) (lenStr.toNat!)
+      let nbStr := match nextBase with | none => "none" | some v => toString v
+      formatOutcome (.ok ("\"" ++ toString skip ++ ":" ++ nbStr ++ "\""))
     | _ =>
       formatOutcome (.error (.userExn "UnknownVector"))
 

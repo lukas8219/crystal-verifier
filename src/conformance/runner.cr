@@ -143,6 +143,14 @@ module CrystalVerifier::Conformance
         "raft_next_idx_buggy|9223372036854775807",
         "raft_next_idx_fixed|15|5",
         "raft_next_idx_fixed|9223372036854775807|5",
+        # M4 #14: schema v4 u64 LE roundtrip & Follower#already_synced failover skip vectors
+        "v4_u64_le_rt|0",
+        "v4_u64_le_rt|1700000000000",
+        "v4_u64_le_rt|18446744073709551615",
+        "repl_already_synced|100|0|100",
+        "repl_already_synced|100|80|40",
+        "repl_already_synced|100|100|20",
+        "repl_already_synced|none|0|50",
       ]
     end
 
@@ -339,6 +347,29 @@ module CrystalVerifier::Conformance
             last = parts[2].to_i64
             clamped = m > last ? last : m
             puts fmt_ok((clamped + 1).to_s)
+          when "v4_u64_le_rt"
+            val = parts[1].to_u64
+            io = IO::Memory.new
+            IO::ByteFormat::LittleEndian.encode(val, io)
+            io.rewind
+            puts fmt_ok(IO::ByteFormat::LittleEndian.decode(UInt64, io).to_s)
+          when "repl_already_synced"
+            base = parts[1] == "none" ? nil : parts[1].to_i64
+            off = parts[2].to_i64
+            len = parts[3].to_i64
+            skip = 0_i64
+            next_base = base
+            if b = base
+              if off + len <= b
+                skip = len
+              elsif off < b
+                skip = b - off
+              else
+                next_base = nil
+              end
+            end
+            nb_str = next_base ? next_base.to_s : "none"
+            puts fmt_ok("\\"" + skip.to_s + ":" + nb_str + "\\"")
           else
             raise "UnknownVector"
           end
