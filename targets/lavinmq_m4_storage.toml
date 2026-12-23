@@ -1,0 +1,14 @@
+name = "lavinmq_m4_storage"
+entrypoint = "/home/antigravity/lukas8219/lavinmq/src/lavinmq.cr"
+targets = [
+  "MFile",
+  "LavinMQ::Message",
+  "LavinMQ::BytesMessage",
+  "LavinMQ::MessageStore",
+  "LavinMQ::Persister",
+  "LavinMQ::Clustering::Replication::Server",
+  "LavinMQ::Clustering::Replication::Follower",
+  "LavinMQ::Clustering::Replication::Checksums",
+  "LavinMQ::MQTT::PacketIdLog",
+  "LavinMQ::AMQP::Stream::ConsumerOffsets",
+]
