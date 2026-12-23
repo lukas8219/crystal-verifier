@@ -4,29 +4,92 @@ namespace CrystalVerifier.Conformance
 
 open CrystalVerifier
 
-/-- Minimal JSONL line dispatcher; extended in M1-M4 as prelude/stdlib/PoCs grow. -/
+def fmtBv {w : Nat} (r : Except CrystalExn (BitVec w)) : String :=
+  match r with
+  | .ok v    => formatOutcome (.ok (toString v.toInt))
+  | .error e => formatOutcome (.error e)
+
+def fmtBvU {w : Nat} (r : Except CrystalExn (BitVec w)) : String :=
+  match r with
+  | .ok v    => formatOutcome (.ok (toString v.toNat))
+  | .error e => formatOutcome (.error e)
+
+def fmtBool (b : Bool) : String :=
+  formatOutcome (.ok (if b then "true" else "false"))
+
+/-- Simple line-oriented dispatcher covering M0 smoke vectors and M1 BitVec/union edge cases. -/
 def evalLine (line : String) : String :=
   let s := line.trim
   if s.isEmpty then
     ""
-  else if s == "{\"op\":\"smoke_ok\",\"x\":41}" then
-    formatOutcome (.ok "42")
-  else if s == "{\"op\":\"smoke_exn\",\"kind\":\"OverflowError\"}" then
-    formatOutcome (.error .overflowError)
-  else if s == "{\"op\":\"smoke_exn\",\"kind\":\"ArgumentError\"}" then
-    formatOutcome (.error .argumentError)
-  else if s == "{\"op\":\"smoke_exn\",\"kind\":\"DivisionByZeroError\"}" then
-    formatOutcome (.error .divisionByZeroError)
-  else if s == "{\"op\":\"smoke_exn\",\"kind\":\"IndexError\"}" then
-    formatOutcome (.error .indexError)
-  else if s == "{\"op\":\"smoke_exn\",\"kind\":\"KeyError\"}" then
-    formatOutcome (.error .keyError)
-  else if s == "{\"op\":\"smoke_exn\",\"kind\":\"NilAssertionError\"}" then
-    formatOutcome (.error .nilAssertionError)
-  else if s == "{\"op\":\"smoke_exn\",\"kind\":\"TypeCastError\"}" then
-    formatOutcome (.error .typeCastError)
   else
-    formatOutcome (.error (.userExn "UnknownVector"))
+    let parts := s.splitOn "|"
+    match parts with
+    | ["smoke_ok", "41"] => formatOutcome (.ok "42")
+    | ["smoke_exn", "OverflowError"] => formatOutcome (.error .overflowError)
+    | ["smoke_exn", "ArgumentError"] => formatOutcome (.error .argumentError)
+    | ["smoke_exn", "DivisionByZeroError"] => formatOutcome (.error .divisionByZeroError)
+    | ["smoke_exn", "IndexError"] => formatOutcome (.error .indexError)
+    | ["smoke_exn", "KeyError"] => formatOutcome (.error .keyError)
+    | ["smoke_exn", "NilAssertionError"] => formatOutcome (.error .nilAssertionError)
+    | ["smoke_exn", "TypeCastError"] => formatOutcome (.error .typeCastError)
+    | ["fdiv_i32", a, b] =>
+      let av := BitVec.ofInt 32 (a.toInt!)
+      let bv := BitVec.ofInt 32 (b.toInt!)
+      fmtBv (floorDivSigned av bv)
+    | ["fmod_i32", a, b] =>
+      let av := BitVec.ofInt 32 (a.toInt!)
+      let bv := BitVec.ofInt 32 (b.toInt!)
+      fmtBv (floorModSigned av bv)
+    | ["tdiv_i32", a, b] =>
+      let av := BitVec.ofInt 32 (a.toInt!)
+      let bv := BitVec.ofInt 32 (b.toInt!)
+      fmtBv (truncDivSigned av bv)
+    | ["tmod_i32", a, b] =>
+      let av := BitVec.ofInt 32 (a.toInt!)
+      let bv := BitVec.ofInt 32 (b.toInt!)
+      fmtBv (truncModSigned av bv)
+    | ["shr_i32", a, c] =>
+      let av := BitVec.ofInt 32 (a.toInt!)
+      fmtBv (crystalShrSigned av (c.toInt!) 32)
+    | ["shl_i32", a, c] =>
+      let av := BitVec.ofInt 32 (a.toInt!)
+      fmtBv (crystalShlSigned av (c.toInt!) 32)
+    | ["shr_u32", a, c] =>
+      let av := BitVec.ofNat 32 (a.toNat!)
+      fmtBvU (crystalShrUnsigned av (c.toInt!) 32)
+    | ["add_i32", a, b] =>
+      let av := BitVec.ofInt 32 (a.toInt!)
+      fmtBv (addSignedChecked av (b.toInt!))
+    | ["add_wrap_u8", a, b] =>
+      let av := BitVec.ofNat 8 (a.toNat!)
+      let bv := BitVec.ofInt 8 (b.toInt!)
+      formatOutcome (.ok (toString (addWrap av bv).toNat))
+    | ["add_checked_u8", a, b] =>
+      let av := BitVec.ofNat 8 (a.toNat!)
+      fmtBvU (addUnsignedChecked av (b.toInt!))
+    | ["cast_u32", a] =>
+      fmtBvU (checkedUnsigned 32 (a.toInt!))
+    | ["lt_i64_u64", a, b] =>
+      let av := BitVec.ofInt 64 (a.toInt!)
+      let bv := BitVec.ofNat 64 (b.toNat!)
+      fmtBool (ltSignedUnsigned av bv)
+    | ["union_as_left", tag, v] =>
+      let u : Union2 Int Int := if tag == "L" then .inl (v.toInt!) else .inr (v.toInt!)
+      match u.asLeft with
+      | .ok x    => formatOutcome (.ok (toString x))
+      | .error e => formatOutcome (.error e)
+    | ["not_nil", tag, v] =>
+      let o : Option Int := if tag == "S" then some (v.toInt!) else none
+      match notNil o with
+      | .ok x    => formatOutcome (.ok (toString x))
+      | .error e => formatOutcome (.error e)
+    | ["raw_cmp_prio", s1, p1, r1, s2, p2, r2] =>
+      let a : PriorityPos := ⟨BitVec.ofNat 32 (s1.toNat!), BitVec.ofNat 32 (p1.toNat!), BitVec.ofNat 8 (r1.toNat!)⟩
+      let b : PriorityPos := ⟨BitVec.ofNat 32 (s2.toNat!), BitVec.ofNat 32 (p2.toNat!), BitVec.ofNat 8 (r2.toNat!)⟩
+      formatOutcome (.ok (toString (PriorityPos.rawCmp a b)))
+    | _ =>
+      formatOutcome (.error (.userExn "UnknownVector"))
 
 end CrystalVerifier.Conformance
 
