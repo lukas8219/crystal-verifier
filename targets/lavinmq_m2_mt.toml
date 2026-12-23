@@ -1,0 +1,18 @@
+name = "lavinmq_m2_mt_audit"
+entrypoint = "/home/antigravity/lukas8219/lavinmq/src/lavinmq.cr"
+targets = ["LavinMQ*", "RingConsistentHasher", "MFile"]
+
+[guarded_by]
+"LavinMQ::AMQP::Queue#@msg_store" = "@msg_store_lock"
+"LavinMQ::AMQP::Queue#@consumers" = "@consumers_lock"
+"LavinMQ::AMQP::Channel#@unacked" = "@unacked_lock"
+"LavinMQ::AMQP::Consumer#@unacked" = "@capacity_lock"
+"LavinMQ::AMQP::Consumer#@has_capacity" = "@capacity_lock"
+"LavinMQ::AMQP::Client#@socket" = "@write_lock"
+"LavinMQ::MQTT::Client#@socket" = "@write_lock"
+"LavinMQ::VHost#@queues" = "@queues_lock"
+"LavinMQ::VHost#@exchanges" = "@exchanges_lock"
+
+[invariants]
+"LavinMQ::AMQP::Consumer" = ["@unacked <= @prefetch_count"]
+"LavinMQ::AMQP::Channel" = ["@unacked.size >= 0"]
