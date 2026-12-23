@@ -1,0 +1,13 @@
+name: crystal-verifier
+version: 0.1.0
+
+authors:
+  - Lucas Weis Polesello <75316334+lukas8219@users.noreply.github.com>
+
+targets:
+  crystal-verifier:
+    main: src/crystal_verifier.cr
+
+crystal: ">= 1.22.0"
+
+license: Apache-2.0

@@ -1,0 +1,8 @@
+/bin/
+/lib/
+/tmp/
+/lean/.lake/
+/reports/*.tmp
+*.olean
+*.ilean
+.DS_Store
