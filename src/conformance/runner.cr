@@ -38,7 +38,7 @@ module CrystalVerifier::Conformance
   end
 
   # Differential conformance runner comparing a compiled Crystal 1.22.3 binary
-  # against the compiled Lean 4 conformance_runner executable on JSONL vectors.
+  # against the compiled Lean 4 conformance_runner executable on pipe-delimited vectors.
   class Runner
     def initialize(
       @lean_bin : String = File.expand_path("lean/.lake/build/bin/conformance_runner"),
@@ -48,14 +48,72 @@ module CrystalVerifier::Conformance
 
     def default_vectors : Array(String)
       [
-        %({"op":"smoke_ok","x":41}),
-        %({"op":"smoke_exn","kind":"OverflowError"}),
-        %({"op":"smoke_exn","kind":"ArgumentError"}),
-        %({"op":"smoke_exn","kind":"DivisionByZeroError"}),
-        %({"op":"smoke_exn","kind":"IndexError"}),
-        %({"op":"smoke_exn","kind":"KeyError"}),
-        %({"op":"smoke_exn","kind":"NilAssertionError"}),
-        %({"op":"smoke_exn","kind":"TypeCastError"}),
+        # M0 smoke & exact exception classes
+        "smoke_ok|41",
+        "smoke_exn|OverflowError",
+        "smoke_exn|ArgumentError",
+        "smoke_exn|DivisionByZeroError",
+        "smoke_exn|IndexError",
+        "smoke_exn|KeyError",
+        "smoke_exn|NilAssertionError",
+        "smoke_exn|TypeCastError",
+        # M1 Rule #2: floored // and %, truncated tdiv and remainder, MIN // -1 -> ArgumentError, MIN % -1 -> 0
+        "fdiv_i32|5|3",
+        "fdiv_i32|-5|3",
+        "fdiv_i32|5|-3",
+        "fdiv_i32|-5|-3",
+        "fdiv_i32|-2147483648|-1",
+        "fdiv_i32|5|0",
+        "fmod_i32|5|3",
+        "fmod_i32|-5|3",
+        "fmod_i32|5|-3",
+        "fmod_i32|-5|-3",
+        "fmod_i32|-2147483648|-1",
+        "fmod_i32|5|0",
+        "tdiv_i32|-5|3",
+        "tdiv_i32|5|-3",
+        "tdiv_i32|-2147483648|-1",
+        "tdiv_i32|5|0",
+        "tmod_i32|-5|3",
+        "tmod_i32|5|-3",
+        "tmod_i32|-2147483648|-1",
+        "tmod_i32|5|0",
+        # M1 Rule #3: shifts (negative count reverses, MIN raises OverflowError, >= bitwidth returns 0)
+        "shr_i32|8000|1",
+        "shr_i32|-8000|1",
+        "shr_i32|-1|32",
+        "shr_i32|-1|31",
+        "shr_i32|8000|-1",
+        "shr_i32|1|-2147483648",
+        "shl_i32|1|31",
+        "shl_i32|1|32",
+        "shl_i32|-8000|-1",
+        "shl_i32|1|-2147483648",
+        "shr_u32|4294967295|32",
+        "shr_u32|4294967295|1",
+        # M1 Rule #4: checked vs wrapping, receiver-width mixed ops, mixed signed/unsigned comparison
+        "add_i32|2147483647|1",
+        "add_i32|-2147483648|-1",
+        "add_i32|100|-50",
+        "add_wrap_u8|255|1",
+        "add_wrap_u8|10|-20",
+        "add_checked_u8|255|1",
+        "add_checked_u8|10|-20",
+        "add_checked_u8|10|20",
+        "cast_u32|-1",
+        "cast_u32|4294967295",
+        "cast_u32|4294967296",
+        "lt_i64_u64|-1|0",
+        "lt_i64_u64|-9223372036854775808|0",
+        "lt_i64_u64|5|18446744073709551615",
+        "lt_i64_u64|10|5",
+        # Unions, not_nil!, raw Comparable
+        "union_as_left|L|7",
+        "union_as_left|R|7",
+        "not_nil|S|9",
+        "not_nil|N|0",
+        "raw_cmp_prio|1|10|0|1|10|5",
+        "raw_cmp_prio|1|10|0|2|0|0",
       ]
     end
 
@@ -68,9 +126,9 @@ module CrystalVerifier::Conformance
       build_status = Process.run("crystal", ["build", oracle_src, "-o", oracle_bin], error: STDERR)
       raise "Failed to compile Crystal conformance oracle" unless build_status.success?
 
-      input_jsonl = vectors.join("\n") + "\n"
-      crystal_out = run_binary(oracle_bin, input_jsonl)
-      lean_out = run_binary(@lean_bin, input_jsonl)
+      input_data = vectors.join("\n") + "\n"
+      crystal_out = run_binary(oracle_bin, input_data)
+      lean_out = run_binary(@lean_bin, input_data)
 
       c_lines = crystal_out.lines.reject(&.empty?)
       l_lines = lean_out.lines.reject(&.empty?)
@@ -116,8 +174,6 @@ module CrystalVerifier::Conformance
 
     private def crystal_oracle_source : String
       <<-CRYSTAL
-      require "json"
-
       def fmt_ok(json_val : String) : String
         "{\\"ok\\":true,\\"value\\":" + json_val + "}"
       end
@@ -126,17 +182,24 @@ module CrystalVerifier::Conformance
         "{\\"ok\\":false,\\"exception\\":\\"" + ex.class.name + "\\"}"
       end
 
+      def raw_cmp_prio(s1 : UInt32, p1 : UInt32, r1 : UInt8, s2 : UInt32, p2 : UInt32, r2 : UInt8) : Int32
+        if s1 != s2
+          s1 > s2 ? 1 : -1
+        else
+          p1 > p2 ? 1 : (p1 < p2 ? -1 : 0)
+        end
+      end
+
       STDIN.each_line do |line|
         s = line.strip
         next if s.empty?
         begin
-          req = JSON.parse(s)
-          case req["op"].as_s
+          parts = s.split('|')
+          case parts[0]
           when "smoke_ok"
-            x = req["x"].as_i
-            puts fmt_ok((x + 1).to_s)
+            puts fmt_ok((parts[1].to_i32 + 1).to_s)
           when "smoke_exn"
-            case req["kind"].as_s
+            case parts[1]
             when "OverflowError"       then raise OverflowError.new("overflow")
             when "ArgumentError"       then raise ArgumentError.new("arg")
             when "DivisionByZeroError" then raise DivisionByZeroError.new("div0")
@@ -146,6 +209,38 @@ module CrystalVerifier::Conformance
             when "TypeCastError"       then raise TypeCastError.new("cast")
             else                            raise "UnknownVector"
             end
+          when "fdiv_i32"
+            puts fmt_ok((parts[1].to_i32 // parts[2].to_i32).to_s)
+          when "fmod_i32"
+            puts fmt_ok((parts[1].to_i32 % parts[2].to_i32).to_s)
+          when "tdiv_i32"
+            puts fmt_ok((parts[1].to_i32.tdiv(parts[2].to_i32)).to_s)
+          when "tmod_i32"
+            puts fmt_ok((parts[1].to_i32.remainder(parts[2].to_i32)).to_s)
+          when "shr_i32"
+            puts fmt_ok((parts[1].to_i32 >> parts[2].to_i32).to_s)
+          when "shl_i32"
+            puts fmt_ok((parts[1].to_i32 << parts[2].to_i32).to_s)
+          when "shr_u32"
+            puts fmt_ok((parts[1].to_u32 >> parts[2].to_i32).to_s)
+          when "add_i32"
+            puts fmt_ok((parts[1].to_i32 + parts[2].to_i32).to_s)
+          when "add_wrap_u8"
+            puts fmt_ok((parts[1].to_u8 &+ parts[2].to_i32).to_s)
+          when "add_checked_u8"
+            puts fmt_ok((parts[1].to_u8 + parts[2].to_i32).to_s)
+          when "cast_u32"
+            puts fmt_ok((parts[1].to_i64.to_u32).to_s)
+          when "lt_i64_u64"
+            puts fmt_ok((parts[1].to_i64 < parts[2].to_u64).to_s)
+          when "union_as_left"
+            v : Int32 | String = parts[1] == "L" ? parts[2].to_i32 : parts[2]
+            puts fmt_ok(v.as(Int32).to_s)
+          when "not_nil"
+            ov : Int32? = parts[1] == "S" ? parts[2].to_i32 : nil
+            puts fmt_ok(ov.not_nil!.to_s)
+          when "raw_cmp_prio"
+            puts fmt_ok(raw_cmp_prio(parts[1].to_u32, parts[2].to_u32, parts[3].to_u8, parts[4].to_u32, parts[5].to_u32, parts[6].to_u8).to_s)
           else
             raise "UnknownVector"
           end
