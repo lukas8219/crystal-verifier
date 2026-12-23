@@ -96,23 +96,34 @@ if [ "${#MODULES[@]}" -gt 0 ]; then
   fi
 
   if [ -n "$CHECKER" ]; then
-    for mod in "${MODULES[@]}"; do
-      mod_dir="$LEAN_DIR/${mod//.//}"
-      if [ -d "$mod_dir" ]; then
-        (cd "$LEAN_DIR" && lake env "$CHECKER" "$mod")
-      else
-        (cd "$LEAN_DIR" && lake env "$CHECKER" --fresh "$mod")
-      fi
-    done
+    CHECK_CMD="lake env \"$CHECKER\""
   elif [ -f "$LEAN_DIR/lakefile.toml" ] && grep -q 'lean4checker' "$LEAN_DIR/lakefile.toml"; then
     (cd "$LEAN_DIR" && lake build lean4checker)
+    CHECK_CMD="lake exe lean4checker"
+  else
+    CHECK_CMD=""
+  fi
+
+  if [ -n "$CHECK_CMD" ]; then
+    MAX_JOBS=4
+    PIDS=()
     for mod in "${MODULES[@]}"; do
       mod_dir="$LEAN_DIR/${mod//.//}"
       if [ -d "$mod_dir" ]; then
-        (cd "$LEAN_DIR" && lake exe lean4checker "$mod")
+        (cd "$LEAN_DIR" && eval "$CHECK_CMD \"$mod\"") &
       else
-        (cd "$LEAN_DIR" && lake exe lean4checker --fresh "$mod")
+        (cd "$LEAN_DIR" && eval "$CHECK_CMD --fresh \"$mod\"") &
       fi
+      PIDS+=($!)
+      if [ "${#PIDS[@]}" -ge "$MAX_JOBS" ]; then
+        for pid in "${PIDS[@]}"; do
+          wait "$pid"
+        done
+        PIDS=()
+      fi
+    done
+    for pid in "${PIDS[@]}"; do
+      wait "$pid"
     done
   fi
 fi
