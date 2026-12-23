@@ -1,0 +1,118 @@
+{
+  "version": "0.1",
+  "entrypoint": "fixtures/mutex_sync.cr",
+  "crystal_version": "1.22.3",
+  "endianness": "little",
+  "drift_hash": "0000000000000000000000000000000000000000000000000000000000000003",
+  "types": [
+    {
+      "name": "SafeCounter",
+      "kind": "class",
+      "byte_size": null,
+      "is_flags": false,
+      "immutable": false,
+      "includes_comparable": false,
+      "variants": [],
+      "fields": [
+        {
+          "name": "@lock",
+          "type_name": "Mutex",
+          "byte_size": 8,
+          "guarded_by": null,
+          "immutable": true,
+          "span": { "file": "fixtures/mutex_sync.cr", "line": 2, "column": 3 }
+        },
+        {
+          "name": "@count",
+          "type_name": "Int32",
+          "byte_size": 4,
+          "guarded_by": "@lock",
+          "immutable": false,
+          "span": { "file": "fixtures/mutex_sync.cr", "line": 4, "column": 3 }
+        }
+      ],
+      "invariants": ["@count >= 0"],
+      "annotations": [],
+      "span": { "file": "fixtures/mutex_sync.cr", "line": 1, "column": 1 }
+    }
+  ],
+  "functions": [
+    {
+      "id": "SafeCounter#inc",
+      "owner": "SafeCounter",
+      "name": "inc",
+      "params": [],
+      "return_type": "Int32",
+      "effects": ["MayRaise", "SharedMut"],
+      "requires": [],
+      "ensures": ["@count >= 0"],
+      "guarded_locks": ["@lock"],
+      "calls": [],
+      "body": [
+        {
+          "kind": "sync",
+          "target": null,
+          "lock_name": "@lock",
+          "lock_is_reentrant": false,
+          "expr": null,
+          "cond": null,
+          "body": [
+            {
+              "kind": "ivar_assign",
+              "target": "@count",
+              "lock_name": null,
+              "lock_is_reentrant": false,
+              "expr": {
+                "kind": "prim",
+                "type_name": "Int32",
+                "value": null,
+                "op": "AddChecked",
+                "name": "+",
+                "target": null,
+                "args": [
+                  {
+                    "kind": "ivar",
+                    "type_name": "Int32",
+                    "value": null,
+                    "op": null,
+                    "name": "@count",
+                    "target": null,
+                    "args": [],
+                    "inlined_block": null,
+                    "span": { "file": "fixtures/mutex_sync.cr", "line": 8, "column": 16 }
+                  },
+                  {
+                    "kind": "lit_int",
+                    "type_name": "Int32",
+                    "value": 1,
+                    "op": null,
+                    "name": null,
+                    "target": null,
+                    "args": [],
+                    "inlined_block": null,
+                    "span": { "file": "fixtures/mutex_sync.cr", "line": 8, "column": 25 }
+                  }
+                ],
+                "inlined_block": null,
+                "span": { "file": "fixtures/mutex_sync.cr", "line": 8, "column": 16 }
+              },
+              "cond": null,
+              "body": [],
+              "else_body": [],
+              "ensure_body": [],
+              "message": null,
+              "span": { "file": "fixtures/mutex_sync.cr", "line": 8, "column": 7 }
+            }
+          ],
+          "else_body": [],
+          "ensure_body": [],
+          "message": null,
+          "span": { "file": "fixtures/mutex_sync.cr", "line": 7, "column": 5 }
+        }
+      ],
+      "span": { "file": "fixtures/mutex_sync.cr", "line": 6, "column": 3 },
+      "drift_hash": "0000000000000000000000000000000000000000000000000000000000000033"
+    }
+  ],
+  "diagnostics": []
+}
