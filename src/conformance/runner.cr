@@ -122,6 +122,18 @@ module CrystalVerifier::Conformance
         "bytes_sub_get|4|2|0",
         "find_first_ge|5|3",
         "find_first_ge|5|9",
+        # M1 #10: Array/Deque negative indices, insertion-ordered Hash, non-UTF-8 String, ensure
+        "arr_neg|-1",
+        "arr_neg|-3",
+        "arr_neg|-4",
+        "arr_neg|3",
+        "deque_neg|-1",
+        "deque_neg|-4",
+        "hash_inplace_order",
+        "hash_del_reinsert",
+        "str_raw_eq|255|254",
+        "str_raw_eq|255|255",
+        "ensure_raise",
       ]
     end
 
@@ -272,6 +284,43 @@ module CrystalVerifier::Conformance
               i += 1
             end
             puts fmt_ok(found ? found.to_s : "null")
+          when "arr_neg"
+            a = [10, 20, 30]
+            puts fmt_ok(a[parts[1].to_i32].to_s)
+          when "deque_neg"
+            d = Deque{100, 200, 300}
+            puts fmt_ok(d[parts[1].to_i32].to_s)
+          when "hash_inplace_order"
+            h = {} of String => Int32
+            h["a"] = 1
+            h["b"] = 2
+            h["a"] = 99
+            k, v = h.shift
+            puts fmt_ok("\\"" + k + ":" + v.to_s + ":" + h.keys.join(",") + "\\"")
+          when "hash_del_reinsert"
+            h = {} of String => Int32
+            h["a"] = 1
+            h["b"] = 2
+            h.delete("a")
+            h["a"] = 3
+            puts fmt_ok("\\"" + h.keys.join(",") + "\\"")
+          when "str_raw_eq"
+            s1 = String.new(Bytes[parts[1].to_u8])
+            s2 = String.new(Bytes[parts[2].to_u8])
+            puts fmt_ok((s1 == s2).to_s)
+          when "ensure_raise"
+            ran = false
+            ex_name = ""
+            begin
+              begin
+                raise ArgumentError.new("boom")
+              ensure
+                ran = true
+              end
+            rescue ex
+              ex_name = ex.class.name
+            end
+            puts fmt_ok("\\"" + ex_name + ":" + ran.to_s + "\\"")
           else
             raise "UnknownVector"
           end
