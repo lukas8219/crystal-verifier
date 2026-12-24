@@ -105,9 +105,17 @@ if [ "${#MODULES[@]}" -gt 0 ]; then
   fi
 
   if [ -n "$CHECK_CMD" ]; then
+    ROOT_LIBS=()
+    for mod in "${MODULES[@]}"; do
+      case "$mod" in
+        *.*) continue ;;
+        *) ROOT_LIBS+=("$mod") ;;
+      esac
+    done
+    [ "${#ROOT_LIBS[@]}" -eq 0 ] && ROOT_LIBS=("${MODULES[@]}")
     MAX_JOBS=4
     PIDS=()
-    for mod in "${MODULES[@]}"; do
+    for mod in "${ROOT_LIBS[@]}"; do
       mod_dir="$LEAN_DIR/${mod//.//}"
       if [ -d "$mod_dir" ]; then
         (cd "$LEAN_DIR" && eval "$CHECK_CMD \"$mod\"") &
@@ -138,16 +146,32 @@ done
 
 THEOREMS=$(python3 - "${SCAN_FILES}" <<'PY'
 import re, sys
+def strip_comments(src):
+    out, i, depth, n = [], 0, 0, len(src)
+    while i < n:
+        if src[i:i+2] == "/-":
+            depth += 1; i += 2
+        elif src[i:i+2] == "-/" and depth > 0:
+            depth -= 1; i += 2
+        elif depth == 0:
+            if src[i:i+2] == "--":
+                while i < n and src[i] != "\n": i += 1
+            else:
+                out.append(src[i]); i += 1
+        else:
+            if src[i] == "\n": out.append("\n")
+            i += 1
+    return "".join(out)
+
 files = sys.argv[1].split()
 theorems = []
-ns_stack = []
 for path in files:
-    src = open(path, encoding="utf-8").read()
+    src = strip_comments(open(path, encoding="utf-8").read())
     ns = []
     for line in src.splitlines():
         m_ns = re.match(r'^\s*namespace\s+([A-Za-z0-9_.]+)', line)
         m_end = re.match(r'^\s*end\s+([A-Za-z0-9_.]+)', line)
-        m_thm = re.match(r'^\s*(?:private\s+)?theorem\s+([A-Za-z0-9_\'\.]+)', line)
+        m_thm = re.match(r'^\s*(?:private\s+)?theorem\s+([A-Za-z0-9_\'\.?]+)', line)
         if m_ns:
             ns.append(m_ns.group(1))
         elif m_end and ns:
@@ -217,13 +241,25 @@ def extract_header(src, start):
 
 for path in files:
     src = open(path, encoding="utf-8").read()
-    defined = set(re.findall(r'^\s*(?:private\s+)?theorem\s+([A-Za-z0-9_\']+)', src, flags=re.MULTILINE))
-    for m in re.finditer(r'^\s*theorem\s+([A-Za-z0-9_\']+)\s*', src, flags=re.MULTILINE):
+    defined = set(re.findall(r'^\s*(?:private\s+)?theorem\s+([A-Za-z0-9_\'?]+)', src, flags=re.MULTILINE))
+    for m in re.finditer(r'^\s*theorem\s+([A-Za-z0-9_\'?]+)\s*', src, flags=re.MULTILINE):
         name = m.group(1)
         if name.endswith("_nonvacuous"):
             continue
         sig = extract_header(src, m.end())
-        if re.search(r'\(h[A-Za-z0-9_]*\s*:', sig):
+        data_types = ("Nat", "Int", "Bool", "String", "Option", "List", "BitVec",
+                      "UInt8", "UInt32", "UInt64", "ByteArray", "BytesView",
+                      "CrystalArray", "CrystalDeque", "CrystalHash", "CrystalString",
+                      "UnackedDeque", "NodeState", "ClusterState", "MMapRegion",
+                      "DiskState", "FracPerm")
+        has_hyp = False
+        for bm in re.finditer(r'\((h[A-Za-z0-9_]*)\s*:\s*([^)]+)\)', sig):
+            btype = bm.group(2).strip()
+            head = btype.split()[0] if btype else ""
+            if head not in data_types:
+                has_hyp = True
+                break
+        if has_hyp:
             if f"{name}_nonvacuous" not in defined:
                 missing.append(f"{path}: theorem `{name}` has hypothesis binder but lacks `{name}_nonvacuous`")
 if missing:
