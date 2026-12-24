@@ -112,6 +112,8 @@ module CrystalVerifier::Frontend
       variants = [] of String
       if type.is_a?(Crystal::UnionType)
         variants = type.union_types.map(&.to_s).sort
+      elsif type.is_a?(Crystal::EnumType)
+        variants = type.types.compact_map { |name, val| val.is_a?(Crystal::Const) ? name : nil }
       end
 
       includes_comparable = false
@@ -250,7 +252,22 @@ module CrystalVerifier::Frontend
 
       body_stmts = lower_node_to_stmts(d.body, effects, calls, guarded_locks)
       effect_list = effects.empty? ? [CIR::Effect::Pure] : CIR::EffectSet.new(effects.to_a).effects
-      ret_type = d.type?.try(&.to_s) || d.body.type?.try(&.to_s) || d.return_type.try(&.to_s) || "Nil"
+      ret_type = begin
+        dt = d.type?.try(&.to_s)
+        bt = d.body.type?.try(&.to_s)
+        rt = d.return_type.try(&.to_s)
+        if dt && !dt.empty? && dt != "Nil"
+          dt
+        elsif rt && !rt.empty?
+          rt
+        elsif bt && !bt.empty? && bt != "Nil"
+          bt
+        elsif d.body.is_a?(Crystal::Nop) || d.body.is_a?(Crystal::NilLiteral)
+          "Nil"
+        else
+          "Unknown"
+        end
+      end
       span = span_from_node(d)
       fn_hash = Digest::SHA256.hexdigest("#{id}|#{ret_type}|#{params.map(&.type_name).join(",")}|#{d.body}")
 

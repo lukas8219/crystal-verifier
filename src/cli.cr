@@ -34,6 +34,8 @@ module CrystalVerifier::CLI
       run_drift(rest)
     when "gen-confinement-overlay"
       run_gen_confinement_overlay(rest)
+    when "emit-lean"
+      run_emit_lean(rest)
     when "conformance"
       run_conformance(rest)
     when "version", "--version", "-v"
@@ -55,6 +57,7 @@ module CrystalVerifier::CLI
         crystal-verifier sweep [entrypoint.cr] [--manifest <file.toml>] [--baseline <file.json>] [--update-baseline] [--git-diff <ref>] [--changed-files <csv>] [--crystal-path <path>] [--output <report.json>]
         crystal-verifier drift [entrypoint.cr] --manifest <file.toml> [--lock <drift.lock>] [--update | --check] [--crystal-path <path>] [--output <report.json>]
         crystal-verifier gen-confinement-overlay -m <file.toml> -o <out.cr> [--crystal-path <path>]
+        crystal-verifier emit-lean [entrypoint.cr] -m <file.toml> [--slice <name>] [--namespace <Name>] [--crystal-path <path>] [-o <out.lean>]
         crystal-verifier conformance [--all] [--fuzz <N>]
         crystal-verifier version
       USAGE
@@ -522,6 +525,54 @@ module CrystalVerifier::CLI
     Dir.mkdir_p(File.dirname(out_file))
     File.write(out_file, overlay)
     puts "Wrote confinement overlay #{out_file} (#{manifest.confined.size} confined type(s))"
+    0
+  end
+
+  private def self.run_emit_lean(args : Array(String)) : Int32
+    output_path : String? = nil
+    manifest_path : String? = nil
+    slice_name : String? = nil
+    namespace : String? = nil
+    crystal_path : String? = nil
+    flags = [] of String
+    remaining = [] of String
+
+    OptionParser.parse(args) do |p|
+      p.on("-o PATH", "--output=PATH", "Output Lean 4 file path") { |v| output_path = v }
+      p.on("-m PATH", "--manifest=PATH", "Target manifest (TOML/JSON)") { |v| manifest_path = v }
+      p.on("--slice=NAME", "Emit only the named [slices] entry from manifest") { |v| slice_name = v }
+      p.on("--namespace=NAME", "Lean 4 namespace for emitted definitions") { |v| namespace = v }
+      p.on("--crystal-path=PATH", "Override CRYSTAL_PATH") { |v| crystal_path = v }
+      p.on("-D FLAG", "Pass compile flag to Crystal::Compiler") { |v| flags << v }
+      p.unknown_args { |before, after| remaining = before + after }
+    end
+
+    manifest = manifest_path ? CrystalVerifier::Frontend::Manifest.load(manifest_path.not_nil!) : nil
+    if sn = slice_name
+      unless manifest
+        STDERR.puts "Error: --slice requires --manifest"
+        return 1
+      end
+      manifest = manifest.for_slice(sn)
+    end
+
+    entrypoint = resolve_entrypoint(manifest, manifest_path, remaining)
+    unless entrypoint
+      STDERR.puts "Error: missing entrypoint .cr path"
+      return 1
+    end
+
+    analysis = CrystalVerifier::Frontend.analyze_closed_world(entrypoint, crystal_path: crystal_path, flags: flags)
+    mod = CrystalVerifier::Frontend::CirDumper.new(analysis, manifest: manifest).dump
+    result = CrystalVerifier::Backend::LeanEmitter.emit_pure_module(mod, namespace: namespace)
+
+    if out_file = output_path
+      Dir.mkdir_p(File.dirname(out_file))
+      File.write(out_file, result.source)
+      puts "Wrote Lean module #{out_file} (#{result.emitted_types.size} types, #{result.emitted_functions.size} funcs, #{result.skipped_types.size} skipped types, #{result.skipped_functions.size} skipped funcs, drift=#{mod.drift_hash[0, 12]})"
+    else
+      puts result.source
+    end
     0
   end
 end

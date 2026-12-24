@@ -2,6 +2,7 @@ require "../cir"
 require "./value_lowering"
 require "./control_flow"
 require "./vcgen"
+require "./pure_function_emitter"
 
 module CrystalVerifier::Backend
   # Emits clean Lean 4 module source from a CIR::Module and its VCGen obligations,
@@ -99,6 +100,10 @@ module CrystalVerifier::Backend
       include_crystal_vc_import : Bool = true,
     ) : String
       emit(mod, obligations, include_crystal_vc_import).source
+    end
+
+    def self.emit_pure_module(mod : CIR::Module, namespace : String? = nil) : PureFunctionEmitter::Result
+      PureFunctionEmitter.emit(mod, namespace: namespace)
     end
 
     private def self.count_non_blank_non_comment(text : String) : Int32
