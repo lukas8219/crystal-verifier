@@ -370,6 +370,23 @@ module CrystalVerifier::Frontend
             body: block_body,
             span: span_from_node(node),
           )
+        elsif node.name == "spawn" && node.block
+          effects << CIR::Effect::CanYield
+          calls << "spawn"
+          block_body = lower_node_to_stmts(node.block.not_nil!.body, effects, calls, guarded_locks)
+          stmts << CIR::Stmt.new(
+            kind: "spawn",
+            body: block_body,
+            span: span_from_node(node),
+          )
+        elsif node.name == "loop" && node.block
+          block_body = lower_node_to_stmts(node.block.not_nil!.body, effects, calls, guarded_locks)
+          stmts << CIR::Stmt.new(
+            kind: "while",
+            cond: CIR::Expr.new(kind: "lit_bool", type_name: "Bool", value: JSON::Any.new(true), span: span_from_node(node)),
+            body: block_body,
+            span: span_from_node(node),
+          )
         elsif node.name == "raise"
           effects << CIR::Effect::MayRaise
           stmts << CIR::Stmt.new(
