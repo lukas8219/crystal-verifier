@@ -154,6 +154,94 @@ module CrystalVerifier::Conformance
       ]
     end
 
+    def generate_fuzz_vectors(count : Int32, seed : UInt64 = 0xC4157A1_u64) : Array(String)
+      rng = Random::PCG32.new(seed)
+      i32_edge = [Int32::MIN, Int32::MIN + 1, -1000, -5, -1, 0, 1, 3, 5, 31, 32, 1000, Int32::MAX - 1, Int32::MAX]
+      i64_edge = [Int64::MIN, -1_i64, 0_i64, 1_i64, 100_i64, Int64::MAX - 1, Int64::MAX]
+      u64_edge = [0_u64, 1_u64, 42_u64, 1_700_000_000_000_u64, UInt64::MAX - 1, UInt64::MAX]
+      shift_edge = [Int32::MIN, -40, -32, -31, -1, 0, 1, 7, 31, 32, 40, Int32::MAX]
+
+      ops = [
+        "fdiv_i32", "fmod_i32", "tdiv_i32", "tmod_i32",
+        "shr_i32", "shl_i32", "shr_u32",
+        "add_i32", "add_wrap_u8", "add_checked_u8",
+        "cast_u32", "lt_i64_u64", "union_as_left", "not_nil",
+        "raw_cmp_prio", "bytes_u32_le", "bytes_u32_be", "bytes_sub_get",
+        "find_first_ge", "arr_neg", "deque_neg", "str_raw_eq",
+        "raft_quorum", "raft_next_idx_buggy", "raft_next_idx_fixed",
+        "v4_u64_le_rt", "repl_already_synced",
+      ]
+
+      vectors = Array(String).new(Math.max(0, count))
+      count.times do
+        op = ops[rng.rand(ops.size)]
+        vec = case op
+              when "fdiv_i32", "fmod_i32", "tdiv_i32", "tmod_i32", "add_i32"
+                a = rng.rand(2) == 0 ? i32_edge[rng.rand(i32_edge.size)] : rng.next_u.to_i32!
+                b = rng.rand(2) == 0 ? i32_edge[rng.rand(i32_edge.size)] : rng.next_u.to_i32!
+                "#{op}|#{a}|#{b}"
+              when "shr_i32", "shl_i32"
+                a = rng.rand(2) == 0 ? i32_edge[rng.rand(i32_edge.size)] : rng.next_u.to_i32!
+                c = rng.rand(2) == 0 ? shift_edge[rng.rand(shift_edge.size)] : rng.rand(-40..40)
+                "#{op}|#{a}|#{c}"
+              when "shr_u32"
+                a = rng.next_u
+                c = rng.rand(2) == 0 ? shift_edge[rng.rand(shift_edge.size)] : rng.rand(-40..40)
+                "shr_u32|#{a}|#{c}"
+              when "add_wrap_u8", "add_checked_u8"
+                a = rng.rand(0..255)
+                b = rng.rand(-300..300)
+                "#{op}|#{a}|#{b}"
+              when "cast_u32"
+                a = rng.rand(2) == 0 ? i64_edge[rng.rand(i64_edge.size)] : rng.rand(-100_000_i64..5_000_000_000_i64)
+                "cast_u32|#{a}"
+              when "lt_i64_u64"
+                u1 = (rng.next_u.to_u64 << 32) | rng.next_u.to_u64
+                u2 = (rng.next_u.to_u64 << 32) | rng.next_u.to_u64
+                a = rng.rand(2) == 0 ? i64_edge[rng.rand(i64_edge.size)] : u1.to_i64!
+                b = rng.rand(2) == 0 ? u64_edge[rng.rand(u64_edge.size)] : u2
+                "lt_i64_u64|#{a}|#{b}"
+              when "union_as_left"
+                tag = rng.rand(2) == 0 ? "L" : "R"
+                "union_as_left|#{tag}|#{rng.rand(-1000..1000)}"
+              when "not_nil"
+                tag = rng.rand(2) == 0 ? "S" : "N"
+                "not_nil|#{tag}|#{rng.rand(-1000..1000)}"
+              when "raw_cmp_prio"
+                "raw_cmp_prio|#{rng.rand(0..10)}|#{rng.rand(0..20)}|#{rng.rand(0..255)}|#{rng.rand(0..10)}|#{rng.rand(0..20)}|#{rng.rand(0..255)}"
+              when "bytes_u32_le", "bytes_u32_be"
+                "#{op}|#{rng.rand(0..255)}|#{rng.rand(0..255)}|#{rng.rand(0..255)}|#{rng.rand(0..255)}"
+              when "bytes_sub_get"
+                "bytes_sub_get|#{rng.rand(0..6)}|#{rng.rand(0..6)}|#{rng.rand(0..5)}"
+              when "find_first_ge"
+                "find_first_ge|#{rng.rand(0..64)}|#{rng.rand(0..70)}"
+              when "arr_neg", "deque_neg"
+                "#{op}|#{rng.rand(-6..6)}"
+              when "str_raw_eq"
+                "str_raw_eq|#{rng.rand(0..255)}|#{rng.rand(0..255)}"
+              when "raft_quorum"
+                "raft_quorum|#{rng.rand(1..15)}"
+              when "raft_next_idx_buggy"
+                m = rng.rand(2) == 0 ? Int64::MAX : rng.rand(0_i64..100_000_i64)
+                "raft_next_idx_buggy|#{m}"
+              when "raft_next_idx_fixed"
+                m = rng.rand(2) == 0 ? Int64::MAX : rng.rand(0_i64..100_000_i64)
+                last = rng.rand(0_i64..100_000_i64)
+                "raft_next_idx_fixed|#{m}|#{last}"
+              when "v4_u64_le_rt"
+                val = rng.rand(2) == 0 ? u64_edge[rng.rand(u64_edge.size)] : rng.next_u
+                "v4_u64_le_rt|#{val}"
+              when "repl_already_synced"
+                base = rng.rand(4) == 0 ? "none" : rng.rand(0..200).to_s
+                "repl_already_synced|#{base}|#{rng.rand(0..250)}|#{rng.rand(0..150)}"
+              else
+                "smoke_ok|41"
+              end
+        vectors << vec
+      end
+      vectors
+    end
+
     def run(vectors : Array(String) = default_vectors) : Report
       Dir.mkdir_p(@oracle_dir)
       oracle_src = File.join(@oracle_dir, "oracle.cr")

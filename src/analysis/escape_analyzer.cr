@@ -125,8 +125,9 @@ module CrystalVerifier::Analysis
     def initialize(
       @mod : CIR::Module,
       extra_shared_roots : Enumerable(String) = [] of String,
+      use_default_shared_roots : Bool = true,
     )
-      @shared_roots = Set(String).new(DEFAULT_SHARED_ROOTS)
+      @shared_roots = use_default_shared_roots ? Set(String).new(DEFAULT_SHARED_ROOTS) : Set(String).new
       extra_shared_roots.each { |r| @shared_roots << r }
 
       @types_by_name = {} of String => CIR::TypeDef

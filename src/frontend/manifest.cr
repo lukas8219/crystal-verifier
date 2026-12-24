@@ -9,20 +9,45 @@ module CrystalVerifier::Frontend
     property name : String
     property entrypoint : String
     property targets : Array(String)
+    property shared_roots : Array(String)
+    property baseline : String?
+    property drift_lock : String?
     property guarded_by : Hash(String, String)
     property immutables : Array(String)
     property invariants : Hash(String, Array(String))
+    property slices : Hash(String, Array(String))
     property audit_all_classes : Bool
 
     def initialize(
       @name : String = "default",
       @entrypoint : String = "",
       @targets : Array(String) = [] of String,
+      @shared_roots : Array(String) = [] of String,
+      @baseline : String? = nil,
+      @drift_lock : String? = nil,
       @guarded_by : Hash(String, String) = {} of String => String,
       @immutables : Array(String) = [] of String,
       @invariants : Hash(String, Array(String)) = {} of String => Array(String),
+      @slices : Hash(String, Array(String)) = {} of String => Array(String),
       @audit_all_classes : Bool = false,
     )
+    end
+
+    def for_slice(slice_name : String) : Manifest
+      slice_targets = @slices[slice_name]? || raise KeyError.new("Unknown slice '#{slice_name}' in manifest '#{@name}'")
+      Manifest.new(
+        name: "#{@name}:#{slice_name}",
+        entrypoint: @entrypoint,
+        targets: slice_targets.dup,
+        shared_roots: @shared_roots.dup,
+        baseline: @baseline,
+        drift_lock: @drift_lock,
+        guarded_by: @guarded_by.dup,
+        immutables: @immutables.dup,
+        invariants: @invariants.dup,
+        slices: {} of String => Array(String),
+        audit_all_classes: false,
+      )
     end
 
     def self.load(path : String) : Manifest
@@ -58,6 +83,9 @@ module CrystalVerifier::Frontend
           when "name"              then manifest.name = unquote(val)
           when "entrypoint"        then manifest.entrypoint = unquote(val)
           when "targets"           then manifest.targets = parse_string_array(val)
+          when "shared_roots"      then manifest.shared_roots = parse_string_array(val)
+          when "baseline"          then manifest.baseline = unquote(val)
+          when "drift_lock"        then manifest.drift_lock = unquote(val)
           when "immutables"        then manifest.immutables = parse_string_array(val)
           when "audit_all_classes" then manifest.audit_all_classes = (val == "true")
           end
@@ -65,6 +93,8 @@ module CrystalVerifier::Frontend
           manifest.guarded_by[key] = unquote(val)
         when "invariants"
           manifest.invariants[key] = parse_string_array(val)
+        when "slices"
+          manifest.slices[key] = parse_string_array(val)
         end
       end
       manifest
