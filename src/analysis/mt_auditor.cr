@@ -748,9 +748,27 @@ module CrystalVerifier::Analysis
             types[target] ||= expr.type_name
           end
         end
+        if cond = stmt.cond
+          scan_fn_expr_var_types(cond, types)
+        end
+        if expr = stmt.expr
+          scan_fn_expr_var_types(expr, types)
+        end
         scan_fn_var_types(stmt.body, types)
         scan_fn_var_types(stmt.else_body, types)
         scan_fn_var_types(stmt.ensure_body, types)
+      end
+    end
+
+    private def scan_fn_expr_var_types(expr : CIR::Expr, types : Hash(String, String)) : Nil
+      if target = expr.target
+        scan_fn_expr_var_types(target, types)
+      end
+      expr.args.each do |arg|
+        scan_fn_expr_var_types(arg, types)
+      end
+      if block = expr.inlined_block
+        scan_fn_var_types(block, types)
       end
     end
 

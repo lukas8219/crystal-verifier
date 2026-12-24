@@ -311,6 +311,91 @@ module CrystalVerifier::Frontend
           else_body: else_body,
           span: span_from_node(node),
         )
+      when Crystal::Unless
+        cond = lower_expr(node.cond, effects, calls, guarded_locks)
+        then_body = lower_node_to_stmts(node.then, effects, calls, guarded_locks)
+        else_body = lower_node_to_stmts(node.else, effects, calls, guarded_locks)
+        stmts << CIR::Stmt.new(
+          kind: "if",
+          cond: CIR::Expr.new(
+            kind: "prim",
+            type_name: "Bool",
+            op: CIR::PrimOp::BoolNot,
+            name: "!",
+            args: [cond],
+            span: span_from_node(node.cond),
+          ),
+          body: then_body,
+          else_body: else_body,
+          span: span_from_node(node),
+        )
+      when Crystal::Case
+        case_cond = node.cond.try { |c| lower_expr(c, effects, calls, guarded_locks) }
+        branches = node.whens.map do |wh|
+          cond_exprs = wh.conds.map do |wc|
+            wc_expr = lower_expr(wc, effects, calls, guarded_locks)
+            if case_cond
+              CIR::Expr.new(
+                kind: "prim",
+                type_name: "Bool",
+                op: CIR::PrimOp::Eq,
+                name: "==",
+                args: [case_cond, wc_expr],
+                span: span_from_node(wc),
+              )
+            else
+              wc_expr
+            end
+          end
+          when_cond = if cond_exprs.empty?
+                        CIR::Expr.new(kind: "lit_bool", type_name: "Bool", value: JSON::Any.new(false), span: span_from_node(wh))
+                      else
+                        cond_exprs.reduce do |lhs, rhs|
+                          CIR::Expr.new(
+                            kind: "prim",
+                            type_name: "Bool",
+                            op: CIR::PrimOp::BoolOr,
+                            name: "||",
+                            args: [lhs, rhs],
+                            span: span_from_node(wh),
+                          )
+                        end
+                      end
+          when_body = lower_node_to_stmts(wh.body, effects, calls, guarded_locks)
+          {when_cond, when_body, span_from_node(wh)}
+        end
+        acc = node.else.try { |e| lower_node_to_stmts(e, effects, calls, guarded_locks) } || [] of CIR::Stmt
+        branches.reverse_each do |(when_cond, when_body, wh_span)|
+          acc = [CIR::Stmt.new(
+            kind: "if",
+            cond: when_cond,
+            body: when_body,
+            else_body: acc,
+            span: wh_span,
+          )]
+        end
+        stmts.concat(acc)
+      when Crystal::MultiAssign
+        values = node.values.map { |v| lower_expr(v, effects, calls, guarded_locks) }
+        node.targets.each_with_index do |target, idx|
+          is_ivar = target.is_a?(Crystal::InstanceVar)
+          effects << CIR::Effect::LocalMut if is_ivar
+          stmts << CIR::Stmt.new(
+            kind: is_ivar ? "ivar_assign" : "assign",
+            target: target.to_s,
+            expr: values[idx]?,
+            span: span_from_node(node),
+          )
+        end
+        if values.size > node.targets.size
+          values[node.targets.size..].each_with_index do |extra_rhs, offset|
+            stmts << CIR::Stmt.new(
+              kind: "expr",
+              expr: extra_rhs,
+              span: span_from_node(node.values[node.targets.size + offset]),
+            )
+          end
+        end
       when Crystal::While
         cond = lower_expr(node.cond, effects, calls, guarded_locks)
         body = lower_node_to_stmts(node.body, effects, calls, guarded_locks)
@@ -351,36 +436,46 @@ module CrystalVerifier::Frontend
         stmts << CIR::Stmt.new(kind: "next", expr: val, span: span_from_node(node))
       when Crystal::ExceptionHandler
         body = lower_node_to_stmts(node.body, effects, calls, guarded_locks)
+        else_body = [] of CIR::Stmt
+        if rescues = node.rescues
+          rescues.each do |res|
+            else_body.concat(lower_node_to_stmts(res.body, effects, calls, guarded_locks))
+          end
+        end
+        if node_else = node.else
+          else_body.concat(lower_node_to_stmts(node_else, effects, calls, guarded_locks))
+        end
         ensure_body = node.ensure.try { |e| lower_node_to_stmts(e, effects, calls, guarded_locks) } || [] of CIR::Stmt
         stmts << CIR::Stmt.new(
           kind: "try_ensure",
           body: body,
+          else_body: else_body,
           ensure_body: ensure_body,
           span: span_from_node(node),
         )
       when Crystal::Call
-        if node.name == "synchronize" && node.block
+        if node.name == "synchronize" && (blk = node.block)
           lock_name = node.obj.try(&.to_s) || "@lock"
           guarded_locks << lock_name
           effects << CIR::Effect::SharedMut
-          block_body = lower_node_to_stmts(node.block.not_nil!.body, effects, calls, guarded_locks)
+          block_body = lower_node_to_stmts(blk.body, effects, calls, guarded_locks)
           stmts << CIR::Stmt.new(
             kind: "sync",
             lock_name: lock_name,
             body: block_body,
             span: span_from_node(node),
           )
-        elsif node.name == "spawn" && node.block
+        elsif node.name == "spawn" && (blk = node.block)
           effects << CIR::Effect::CanYield
           calls << "spawn"
-          block_body = lower_node_to_stmts(node.block.not_nil!.body, effects, calls, guarded_locks)
+          block_body = lower_node_to_stmts(blk.body, effects, calls, guarded_locks)
           stmts << CIR::Stmt.new(
             kind: "spawn",
             body: block_body,
             span: span_from_node(node),
           )
-        elsif node.name == "loop" && node.block
-          block_body = lower_node_to_stmts(node.block.not_nil!.body, effects, calls, guarded_locks)
+        elsif node.name == "loop" && (blk = node.block)
+          block_body = lower_node_to_stmts(blk.body, effects, calls, guarded_locks)
           stmts << CIR::Stmt.new(
             kind: "while",
             cond: CIR::Expr.new(kind: "lit_bool", type_name: "Bool", value: JSON::Any.new(true), span: span_from_node(node)),
@@ -394,6 +489,8 @@ module CrystalVerifier::Frontend
             message: node.args.first?.try(&.to_s),
             span: span_from_node(node),
           )
+        elsif (expanded = node.expanded) && !expanded.same?(node)
+          return lower_node_to_stmts(expanded, effects, calls, guarded_locks)
         else
           # Check for mutating Hash.new { |h, k| ... }
           if hash_default_block?(node)
@@ -467,8 +564,154 @@ module CrystalVerifier::Frontend
           target: lower_expr(node.obj, effects, calls, guarded_locks),
           span: span,
         )
+      when Crystal::Nop
+        CIR::Expr.new(kind: "lit_nil", type_name: "Nil", span: span)
+      when Crystal::And
+        left = lower_expr(node.left, effects, calls, guarded_locks)
+        right = lower_expr(node.right, effects, calls, guarded_locks)
+        CIR::Expr.new(
+          kind: "prim",
+          type_name: "Bool",
+          op: CIR::PrimOp::BoolAnd,
+          name: "&&",
+          args: [left, right],
+          span: span,
+        )
+      when Crystal::Or
+        left = lower_expr(node.left, effects, calls, guarded_locks)
+        right = lower_expr(node.right, effects, calls, guarded_locks)
+        CIR::Expr.new(
+          kind: "prim",
+          type_name: "Bool",
+          op: CIR::PrimOp::BoolOr,
+          name: "||",
+          args: [left, right],
+          span: span,
+        )
+      when Crystal::Not
+        exp = lower_expr(node.exp, effects, calls, guarded_locks)
+        CIR::Expr.new(
+          kind: "prim",
+          type_name: "Bool",
+          op: CIR::PrimOp::BoolNot,
+          name: "!",
+          args: [exp],
+          span: span,
+        )
+      when Crystal::If
+        cond_expr = lower_expr(node.cond, effects, calls, guarded_locks)
+        then_expr = lower_expr(node.then, effects, calls, guarded_locks)
+        else_expr = lower_expr(node.else, effects, calls, guarded_locks)
+        CIR::Expr.new(
+          kind: "if",
+          type_name: tname,
+          target: cond_expr,
+          args: [then_expr, else_expr],
+          span: span,
+        )
+      when Crystal::Unless
+        cond_expr = lower_expr(node.cond, effects, calls, guarded_locks)
+        not_cond = CIR::Expr.new(
+          kind: "prim",
+          type_name: "Bool",
+          op: CIR::PrimOp::BoolNot,
+          name: "!",
+          args: [cond_expr],
+          span: span_from_node(node.cond),
+        )
+        then_expr = lower_expr(node.then, effects, calls, guarded_locks)
+        else_expr = lower_expr(node.else, effects, calls, guarded_locks)
+        CIR::Expr.new(
+          kind: "if",
+          type_name: tname,
+          target: not_cond,
+          args: [then_expr, else_expr],
+          span: span,
+        )
+      when Crystal::Expressions
+        if node.expressions.empty?
+          CIR::Expr.new(kind: "lit_nil", type_name: "Nil", span: span)
+        elsif node.expressions.size == 1
+          lower_expr(node.expressions.first, effects, calls, guarded_locks)
+        else
+          block_stmts = [] of CIR::Stmt
+          node.expressions.each do |sub|
+            block_stmts.concat(lower_node_to_stmts(sub, effects, calls, guarded_locks))
+          end
+          CIR::Expr.new(
+            kind: "block",
+            type_name: tname,
+            inlined_block: block_stmts,
+            span: span,
+          )
+        end
       when Crystal::Call
-        if expanded = node.expanded
+        if node.name == "synchronize" && (blk = node.block)
+          lock_name = node.obj.try(&.to_s) || "@lock"
+          guarded_locks << lock_name
+          effects << CIR::Effect::SharedMut
+          calls << (node.obj ? "#{node.obj.not_nil!.type?.try(&.to_s) || node.obj}##{node.name}" : node.name)
+          target_expr = node.obj.try { |o| lower_expr(o, effects, calls, guarded_locks) }
+          arg_exprs = node.args.map { |a| lower_expr(a, effects, calls, guarded_locks) }
+          block_stmts = lower_node_to_stmts(blk.body, effects, calls, guarded_locks)
+          sync_stmt = CIR::Stmt.new(
+            kind: "sync",
+            lock_name: lock_name,
+            body: block_stmts,
+            span: span,
+          )
+          return CIR::Expr.new(
+            kind: "call",
+            type_name: tname,
+            name: node.name,
+            target: target_expr,
+            args: arg_exprs,
+            inlined_block: [sync_stmt],
+            span: span,
+          )
+        elsif node.name == "spawn" && (blk = node.block)
+          effects << CIR::Effect::CanYield
+          calls << "spawn"
+          target_expr = node.obj.try { |o| lower_expr(o, effects, calls, guarded_locks) }
+          arg_exprs = node.args.map { |a| lower_expr(a, effects, calls, guarded_locks) }
+          block_stmts = lower_node_to_stmts(blk.body, effects, calls, guarded_locks)
+          spawn_stmt = CIR::Stmt.new(
+            kind: "spawn",
+            body: block_stmts,
+            span: span,
+          )
+          return CIR::Expr.new(
+            kind: "call",
+            type_name: tname,
+            name: node.name,
+            target: target_expr,
+            args: arg_exprs,
+            inlined_block: [spawn_stmt],
+            span: span,
+          )
+        elsif node.name == "loop" && (blk = node.block)
+          calls << (node.obj ? "#{node.obj.not_nil!.type?.try(&.to_s) || node.obj}##{node.name}" : node.name)
+          target_expr = node.obj.try { |o| lower_expr(o, effects, calls, guarded_locks) }
+          arg_exprs = node.args.map { |a| lower_expr(a, effects, calls, guarded_locks) }
+          block_stmts = lower_node_to_stmts(blk.body, effects, calls, guarded_locks)
+          while_stmt = CIR::Stmt.new(
+            kind: "while",
+            cond: CIR::Expr.new(kind: "lit_bool", type_name: "Bool", value: JSON::Any.new(true), span: span),
+            body: block_stmts,
+            span: span,
+          )
+          return CIR::Expr.new(
+            kind: "call",
+            type_name: tname,
+            name: node.name,
+            target: target_expr,
+            args: arg_exprs,
+            inlined_block: [while_stmt],
+            span: span,
+          )
+        end
+
+        if (expanded = node.expanded) && !expanded.same?(node)
           return lower_expr(expanded, effects, calls, guarded_locks)
         end
 
@@ -476,6 +719,12 @@ module CrystalVerifier::Frontend
         prim_op = classify_prim_op(node)
         target_expr = node.obj.try { |o| lower_expr(o, effects, calls, guarded_locks) }
         arg_exprs = node.args.map { |a| lower_expr(a, effects, calls, guarded_locks) }
+        inlined_block = if blk = node.block
+                          stmts_in_blk = lower_node_to_stmts(blk.body, effects, calls, guarded_locks)
+                          stmts_in_blk.empty? ? nil : stmts_in_blk
+                        else
+                          nil
+                        end
 
         if node.name == "yield" || node.name == "spawn" || node.name == "sleep" || node.name == "receive"
           effects << CIR::Effect::CanYield
@@ -495,6 +744,7 @@ module CrystalVerifier::Frontend
             op: prim_op,
             name: node.name,
             args: all_args,
+            inlined_block: inlined_block,
             span: span,
           )
         else
@@ -504,6 +754,7 @@ module CrystalVerifier::Frontend
             name: node.name,
             target: target_expr,
             args: arg_exprs,
+            inlined_block: inlined_block,
             span: span,
           )
         end

@@ -344,14 +344,27 @@ module CrystalVerifier::Analysis
             end
           end
         end
+        if cond = stmt.cond
+          scan_expr_var_types_and_locals(cond, types, locals)
+        end
         if expr = stmt.expr
-          if block = expr.inlined_block
-            scan_var_types_and_locals(block, types, locals)
-          end
+          scan_expr_var_types_and_locals(expr, types, locals)
         end
         scan_var_types_and_locals(stmt.body, types, locals)
         scan_var_types_and_locals(stmt.else_body, types, locals)
         scan_var_types_and_locals(stmt.ensure_body, types, locals)
+      end
+    end
+
+    private def scan_expr_var_types_and_locals(expr : CIR::Expr, types : Hash(String, String), locals : Set(String)) : Nil
+      if target = expr.target
+        scan_expr_var_types_and_locals(target, types, locals)
+      end
+      expr.args.each do |arg|
+        scan_expr_var_types_and_locals(arg, types, locals)
+      end
+      if block = expr.inlined_block
+        scan_var_types_and_locals(block, types, locals)
       end
     end
   end

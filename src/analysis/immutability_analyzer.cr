@@ -303,7 +303,10 @@ module CrystalVerifier::Analysis
       when "if"
         tail_returns_col?(fn, last.body, owner, norm_col, getters, aliases, var_types) ||
           tail_returns_col?(fn, last.else_body, owner, norm_col, getters, aliases, var_types)
-      when "try_ensure", "sync"
+      when "try_ensure"
+        tail_returns_col?(fn, last.body, owner, norm_col, getters, aliases, var_types) ||
+          tail_returns_col?(fn, last.else_body, owner, norm_col, getters, aliases, var_types)
+      when "sync"
         tail_returns_col?(fn, last.body, owner, norm_col, getters, aliases, var_types)
       else
         false
@@ -513,6 +516,14 @@ module CrystalVerifier::Analysis
           type_matches_owner?(fn, target, owner, var_types)
         else
           fn.owner == owner
+        end
+      when "if"
+        expr.args.any? { |branch| expr_aliases_col?(fn, branch, owner, norm_col, getters, aliases, var_types) }
+      when "block"
+        if block = expr.inlined_block
+          tail_returns_col?(fn, block, owner, norm_col, getters, aliases, var_types)
+        else
+          false
         end
       else
         false

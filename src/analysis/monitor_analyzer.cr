@@ -354,6 +354,9 @@ module CrystalVerifier::Analysis
         scan_reentrant_locks_in_stmts(owner, stmt.body, locks)
         scan_reentrant_locks_in_stmts(owner, stmt.else_body, locks)
         scan_reentrant_locks_in_stmts(owner, stmt.ensure_body, locks)
+        if cond = stmt.cond
+          scan_reentrant_locks_in_expr(owner, cond, locks)
+        end
         if expr = stmt.expr
           scan_reentrant_locks_in_expr(owner, expr, locks)
         end
@@ -433,6 +436,7 @@ module CrystalVerifier::Analysis
           loop_exited.each { |k, v| exited[k] ||= v }
         when "try_ensure"
           walk_reentrant_stmts(fn, stmt.body, var_types, stacks, exited, active_fns, diagnostics, seen)
+          walk_reentrant_stmts(fn, stmt.else_body, var_types, stacks, exited, active_fns, diagnostics, seen)
           walk_reentrant_stmts(fn, stmt.ensure_body, var_types, stacks, exited, active_fns, diagnostics, seen)
         else
           if cond = stmt.cond
@@ -742,6 +746,16 @@ module CrystalVerifier::Analysis
             )
           end
         else
+          if cond = stmt.cond
+            collect_unlock_obligations_in_expr(
+              td, struct_name, inv_name, invs, fn, cond, obligations, &next_idx
+            )
+          end
+          if expr = stmt.expr
+            collect_unlock_obligations_in_expr(
+              td, struct_name, inv_name, invs, fn, expr, obligations, &next_idx
+            )
+          end
           collect_unlock_obligations_in_stmts(
             td, struct_name, inv_name, invs, fn, stmt.body, obligations, &next_idx
           )
@@ -752,6 +766,33 @@ module CrystalVerifier::Analysis
             td, struct_name, inv_name, invs, fn, stmt.ensure_body, obligations, &next_idx
           )
         end
+      end
+    end
+
+    private def collect_unlock_obligations_in_expr(
+      td : CIR::TypeDef,
+      struct_name : String,
+      inv_name : String,
+      invs : Array(String),
+      fn : CIR::Function,
+      expr : CIR::Expr,
+      obligations : Array(MonitorUnlockObligation),
+      &next_idx : -> Int32
+    ) : Nil
+      if target = expr.target
+        collect_unlock_obligations_in_expr(
+          td, struct_name, inv_name, invs, fn, target, obligations, &next_idx
+        )
+      end
+      expr.args.each do |arg|
+        collect_unlock_obligations_in_expr(
+          td, struct_name, inv_name, invs, fn, arg, obligations, &next_idx
+        )
+      end
+      if block = expr.inlined_block
+        collect_unlock_obligations_in_stmts(
+          td, struct_name, inv_name, invs, fn, block, obligations, &next_idx
+        )
       end
     end
 
@@ -872,9 +913,66 @@ module CrystalVerifier::Analysis
             obligations: obligations,
           )
 
-          unwind_state.each { |k, v| state[k] = v }
-          unwind_params.each { |k, v| extra_params[k] = v }
-          return false unless body_falls_through
+          else_falls_through = false
+          else_unwind_state = state.dup
+          else_unwind_params = extra_params.dup
+          unless stmt.else_body.empty?
+            else_state = state.dup
+            else_conds = path_conds.dup
+            else_params = extra_params.dup
+            else_falls_through = walk_sync_exit_paths(
+              td: td,
+              struct_name: struct_name,
+              inv_name: inv_name,
+              invs: invs,
+              fn: fn,
+              lock_name: lock_name,
+              sync_idx: sync_idx,
+              stmts: stmt.else_body,
+              state: else_state,
+              path_conds: else_conds,
+              extra_params: else_params,
+              enclosing_ensures: nested_ensures,
+              obligations: obligations,
+              next_exit: next_exit,
+            )
+
+            else_unwind_state = else_state.dup
+            else_unwind_params = else_params.dup
+            apply_ensure_updates(stmt.ensure_body, else_unwind_state, else_unwind_params)
+            emit_single_unlock_vc(
+              td: td,
+              struct_name: struct_name,
+              inv_name: inv_name,
+              invs: invs,
+              fn: fn,
+              lock_name: lock_name,
+              sync_idx: sync_idx,
+              exit_idx: next_exit.call,
+              exit_kind: MonitorUnlockKind::TryEnsureUnwind,
+              span: stmt.span,
+              state: else_unwind_state,
+              path_conds: else_conds,
+              extra_params: else_unwind_params,
+              obligations: obligations,
+            )
+          end
+
+          if body_falls_through && !else_falls_through
+            unwind_state.each { |k, v| state[k] = v }
+            unwind_params.each { |k, v| extra_params[k] = v }
+          elsif else_falls_through && !body_falls_through
+            else_unwind_state.each { |k, v| state[k] = v }
+            else_unwind_params.each { |k, v| extra_params[k] = v }
+          elsif body_falls_through && else_falls_through
+            unwind_state.each { |k, v| state[k] = v }
+            unwind_params.each { |k, v| extra_params[k] = v }
+            else_unwind_params.each { |k, v| extra_params[k] = v }
+          else
+            unwind_state.each { |k, v| state[k] = v }
+            unwind_params.each { |k, v| extra_params[k] = v }
+            return false
+          end
         when "if"
           cond_lean = stmt.cond.try { |c| translate_expr_to_lean(c, state, extra_params, "cond") }
 
@@ -1209,9 +1307,27 @@ module CrystalVerifier::Analysis
             types[target] ||= expr.type_name
           end
         end
+        if cond = stmt.cond
+          scan_expr_var_types(cond, types)
+        end
+        if expr = stmt.expr
+          scan_expr_var_types(expr, types)
+        end
         scan_var_types(stmt.body, types)
         scan_var_types(stmt.else_body, types)
         scan_var_types(stmt.ensure_body, types)
+      end
+    end
+
+    private def scan_expr_var_types(expr : CIR::Expr, types : Hash(String, String)) : Nil
+      if target = expr.target
+        scan_expr_var_types(target, types)
+      end
+      expr.args.each do |arg|
+        scan_expr_var_types(arg, types)
+      end
+      if block = expr.inlined_block
+        scan_var_types(block, types)
       end
     end
   end

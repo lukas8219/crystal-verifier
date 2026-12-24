@@ -360,7 +360,14 @@ module CrystalVerifier::Analysis
         if last = stmt.else_body.last?
           escape_tail_stmt(last, return_type, state)
         end
-      when "try_ensure", "sync"
+      when "try_ensure"
+        if last = stmt.body.last?
+          escape_tail_stmt(last, return_type, state)
+        end
+        if last = stmt.else_body.last?
+          escape_tail_stmt(last, return_type, state)
+        end
+      when "sync"
         if last = stmt.body.last?
           escape_tail_stmt(last, return_type, state)
         end
@@ -578,13 +585,13 @@ module CrystalVerifier::Analysis
           walk_mhp_expr(fn, target, in_loop: in_loop, current_spawn_id: current_spawn_id, ivar_aliases: ivar_aliases)
         end
 
-        next_in_loop = in_loop || loop_call_expr?(expr)
+        block_in_loop = in_loop || loop_call_expr?(expr) || !single_shot_block_call?(expr)
         expr.args.each do |arg|
           escape_ivar_if_ref(fn, arg, ivar_aliases)
           walk_mhp_expr(fn, arg, in_loop: in_loop, current_spawn_id: current_spawn_id, ivar_aliases: ivar_aliases)
         end
         if block = expr.inlined_block
-          walk_mhp_stmts(fn, block, in_loop: next_in_loop, current_spawn_id: current_spawn_id, ivar_aliases: ivar_aliases.dup)
+          walk_mhp_stmts(fn, block, in_loop: block_in_loop, current_spawn_id: current_spawn_id, ivar_aliases: ivar_aliases.dup)
         end
         return
       end
@@ -621,8 +628,30 @@ module CrystalVerifier::Analysis
 
     private def escape_ivar_if_ref(fn : CIR::Function, expr : CIR::Expr, ivar_aliases : Hash(String, String)) : Nil
       return if fn.owner.empty?
-      if name = resolve_ivar_target(expr, ivar_aliases)
-        @escaped_ivars << EscapeAnalyzer.ivar_key(fn.owner, name)
+      case expr.kind
+      when "if"
+        expr.args.each { |branch| escape_ivar_if_ref(fn, branch, ivar_aliases) }
+      when "block"
+        if last = expr.inlined_block.try(&.last?)
+          escape_tail_ivars(fn, last, ivar_aliases)
+        end
+      when "prim"
+        case expr.op
+        when CIR::PrimOp::NotNilChecked,
+             CIR::PrimOp::UnionDowncastChecked,
+             CIR::PrimOp::UnionDowncastNilable
+          if inner = expr.target || expr.args.first?
+            escape_ivar_if_ref(fn, inner, ivar_aliases)
+          end
+        else
+          if name = resolve_ivar_target(expr, ivar_aliases)
+            @escaped_ivars << EscapeAnalyzer.ivar_key(fn.owner, name)
+          end
+        end
+      else
+        if name = resolve_ivar_target(expr, ivar_aliases)
+          @escaped_ivars << EscapeAnalyzer.ivar_key(fn.owner, name)
+        end
       end
     end
 
@@ -635,7 +664,14 @@ module CrystalVerifier::Analysis
         if last = stmt.else_body.last?
           escape_tail_ivars(fn, last, ivar_aliases)
         end
-      when "try_ensure", "sync"
+      when "try_ensure"
+        if last = stmt.body.last?
+          escape_tail_ivars(fn, last, ivar_aliases)
+        end
+        if last = stmt.else_body.last?
+          escape_tail_ivars(fn, last, ivar_aliases)
+        end
+      when "sync"
         if last = stmt.body.last?
           escape_tail_ivars(fn, last, ivar_aliases)
         end
@@ -937,6 +973,10 @@ module CrystalVerifier::Analysis
 
     private def loop_call_expr?(expr : CIR::Expr) : Bool
       expr.kind == "call" && expr.name == "loop"
+    end
+
+    private def single_shot_block_call?(expr : CIR::Expr) : Bool
+      expr.kind == "call" && expr.name.in?("synchronize", "spawn")
     end
 
     private def channel_send_expr?(expr : CIR::Expr) : Bool

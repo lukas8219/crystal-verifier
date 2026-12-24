@@ -620,6 +620,7 @@ module CrystalVerifier::Analysis
           next
         when "try_ensure"
           walk_moves_stmts(fn, stmt.body, var_types, moved, active_locks, reported)
+          walk_moves_stmts(fn, stmt.else_body, var_types, moved, active_locks, reported)
           walk_moves_stmts(fn, stmt.ensure_body, var_types, moved, active_locks, reported)
           next
         when "spawn"
@@ -875,9 +876,27 @@ module CrystalVerifier::Analysis
         if (target = stmt.target) && (expr = stmt.expr)
           record_var_type(types, target, expr.type_name)
         end
+        if cond = stmt.cond
+          scan_expr_var_types(cond, types)
+        end
+        if expr = stmt.expr
+          scan_expr_var_types(expr, types)
+        end
         scan_var_types(stmt.body, types)
         scan_var_types(stmt.else_body, types)
         scan_var_types(stmt.ensure_body, types)
+      end
+    end
+
+    private def scan_expr_var_types(expr : CIR::Expr, types : Hash(String, String)) : Nil
+      if target = expr.target
+        scan_expr_var_types(target, types)
+      end
+      expr.args.each do |arg|
+        scan_expr_var_types(arg, types)
+      end
+      if block = expr.inlined_block
+        scan_var_types(block, types)
       end
     end
 
