@@ -16,6 +16,7 @@ module CrystalVerifier::Frontend
     property immutables : Array(String)
     property invariants : Hash(String, Array(String))
     property slices : Hash(String, Array(String))
+    property confined : Hash(String, Array(String)) = {} of String => Array(String)
     property audit_all_classes : Bool
 
     def initialize(
@@ -29,6 +30,7 @@ module CrystalVerifier::Frontend
       @immutables : Array(String) = [] of String,
       @invariants : Hash(String, Array(String)) = {} of String => Array(String),
       @slices : Hash(String, Array(String)) = {} of String => Array(String),
+      @confined : Hash(String, Array(String)) = {} of String => Array(String),
       @audit_all_classes : Bool = false,
     )
     end
@@ -46,6 +48,7 @@ module CrystalVerifier::Frontend
         immutables: @immutables.dup,
         invariants: @invariants.dup,
         slices: {} of String => Array(String),
+        confined: @confined.dup,
         audit_all_classes: false,
       )
     end
@@ -95,6 +98,8 @@ module CrystalVerifier::Frontend
           manifest.invariants[key] = parse_string_array(val)
         when "slices"
           manifest.slices[key] = parse_string_array(val)
+        when "confined"
+          manifest.confined[key] = parse_string_array(val)
         end
       end
       manifest

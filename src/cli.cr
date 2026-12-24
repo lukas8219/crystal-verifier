@@ -9,6 +9,7 @@ require "./analysis/escape_analyzer"
 require "./analysis/mt_auditor"
 require "./analysis/monitor_analyzer"
 require "./analysis/lock_graph"
+require "./analysis/confinement_analyzer"
 require "./lifecycle"
 
 module CrystalVerifier::CLI
@@ -31,6 +32,8 @@ module CrystalVerifier::CLI
       run_sweep(rest)
     when "drift"
       run_drift(rest)
+    when "gen-confinement-overlay"
+      run_gen_confinement_overlay(rest)
     when "conformance"
       run_conformance(rest)
     when "version", "--version", "-v"
@@ -51,6 +54,7 @@ module CrystalVerifier::CLI
         crystal-verifier check [entrypoint.cr] [--manifest <file.toml>] [--slice <name>] [--git-diff <ref>] [--crystal-path <path>] [--output <report.json>]
         crystal-verifier sweep [entrypoint.cr] [--manifest <file.toml>] [--baseline <file.json>] [--update-baseline] [--git-diff <ref>] [--changed-files <csv>] [--crystal-path <path>] [--output <report.json>]
         crystal-verifier drift [entrypoint.cr] --manifest <file.toml> [--lock <drift.lock>] [--update | --check] [--crystal-path <path>] [--output <report.json>]
+        crystal-verifier gen-confinement-overlay -m <file.toml> -o <out.cr> [--crystal-path <path>]
         crystal-verifier conformance [--all] [--fuzz <N>]
         crystal-verifier version
       USAGE
@@ -283,6 +287,7 @@ module CrystalVerifier::CLI
       mod,
       extra_shared_roots: extra_roots,
       use_default_shared_roots: use_defaults,
+      confined: manifest ? manifest.confined : {} of String => Array(String),
     ).audit
     mon_diags = CrystalVerifier::Analysis::MonitorAnalyzer.audit(mod, manifest: manifest)
     lock_diags = CrystalVerifier::Analysis::LockGraph.analyze(mod)
@@ -476,6 +481,47 @@ module CrystalVerifier::CLI
     else
       puts json
     end
+    0
+  end
+
+  private def self.run_gen_confinement_overlay(args : Array(String)) : Int32
+    output_path : String? = nil
+    manifest_path : String? = nil
+    crystal_path : String? = nil
+    flags = [] of String
+    remaining = [] of String
+
+    OptionParser.parse(args) do |p|
+      p.on("-o PATH", "--output=PATH", "Output Crystal overlay path") { |v| output_path = v }
+      p.on("-m PATH", "--manifest=PATH", "Target manifest (TOML/JSON)") { |v| manifest_path = v }
+      p.on("--crystal-path=PATH", "Override CRYSTAL_PATH") { |v| crystal_path = v }
+      p.on("-D FLAG", "Pass compile flag to Crystal::Compiler") { |v| flags << v }
+      p.unknown_args { |before, after| remaining = before + after }
+    end
+
+    unless manifest_path
+      STDERR.puts "Error: gen-confinement-overlay requires --manifest <file.toml>"
+      return 1
+    end
+    unless out_file = output_path
+      STDERR.puts "Error: gen-confinement-overlay requires -o/--output <out.cr>"
+      return 1
+    end
+
+    manifest = CrystalVerifier::Frontend::Manifest.load(manifest_path.not_nil!)
+    entrypoint = resolve_entrypoint(manifest, manifest_path, remaining)
+    unless entrypoint
+      STDERR.puts "Error: missing entrypoint .cr path"
+      return 1
+    end
+
+    analysis = CrystalVerifier::Frontend.analyze_closed_world(entrypoint, crystal_path: crystal_path, flags: flags)
+    mod = CrystalVerifier::Frontend::CirDumper.new(analysis, manifest: manifest).dump
+    overlay = CrystalVerifier::Analysis::ConfinementAnalyzer.generate_overlay(manifest.confined, mod: mod)
+
+    Dir.mkdir_p(File.dirname(out_file))
+    File.write(out_file, overlay)
+    puts "Wrote confinement overlay #{out_file} (#{manifest.confined.size} confined type(s))"
     0
   end
 end

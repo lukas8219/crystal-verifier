@@ -2,6 +2,7 @@ require "../cir"
 require "./escape_analyzer"
 require "./immutability_analyzer"
 require "./lock_propagation"
+require "./confinement_analyzer"
 
 module CrystalVerifier::Analysis
   # Multi-threaded (-Dpreview_mt) concurrency auditor operating on CIR::Module.
@@ -73,8 +74,10 @@ module CrystalVerifier::Analysis
       @mod : CIR::Module,
       extra_shared_roots : Enumerable(String) = [] of String,
       @use_default_shared_roots : Bool = true,
+      confined : Hash(String, Array(String)) = {} of String => Array(String),
     )
       @extra_shared_roots = extra_shared_roots.to_a
+      @confined = confined
       @types_by_name = {} of String => CIR::TypeDef
       @mod.types.each { |td| @types_by_name[td.name] = td }
       @diagnostics = [] of CIR::Diagnostic
@@ -95,10 +98,20 @@ module CrystalVerifier::Analysis
       @escape_result = escape
       imm = ImmutabilityAnalyzer.new(@mod).analyze
       inherited = LockPropagation.new(@mod).compute
+      conf = ConfinementAnalyzer.new(@mod, @confined)
+
+      conf.audit.each do |diag|
+        add_diagnostic(
+          code: diag.code,
+          severity: diag.severity,
+          message: diag.message,
+          span: diag.span,
+        )
+      end
 
       emit_channel_alias_diagnostics(escape)
-      audit_multiword_tearing(escape, imm, inherited)
-      audit_function_races(escape, imm, inherited)
+      audit_multiword_tearing(escape, imm, inherited, conf)
+      audit_function_races(escape, imm, inherited, conf)
 
       @diagnostics.sort_by { |d| {d.span.file, d.span.line, d.span.column, d.code, d.message} }
     end
@@ -308,10 +321,12 @@ module CrystalVerifier::Analysis
       escape : EscapeResult,
       imm : ImmutabilityAnalyzer::Result,
       inherited : Hash(String, Set(String)),
+      conf : ConfinementAnalyzer,
     ) : Nil
       @mod.types.each do |td|
         next unless escape.shared_type?(td.name)
         next if td.immutable || td.annotations.includes?("Immutable")
+        next if conf.confined_type?(td.name)
 
         td.fields.each do |field|
           next if field.immutable
@@ -458,6 +473,7 @@ module CrystalVerifier::Analysis
       escape : EscapeResult,
       imm : ImmutabilityAnalyzer::Result,
       inherited : Hash(String, Set(String)),
+      conf : ConfinementAnalyzer,
     ) : Nil
       ssl_accesses = {} of String => Array(AccessSite)
 
@@ -465,7 +481,7 @@ module CrystalVerifier::Analysis
         next if fn.name == "initialize"
         var_types = collect_fn_var_types(fn)
         init_locks = inherited[fn.id]?.try(&.to_a) || [] of String
-        walk_race_stmts(fn, fn.body, var_types, escape, imm, init_locks, in_spawn: false, ssl_accesses: ssl_accesses)
+        walk_race_stmts(fn, fn.body, var_types, escape, imm, conf, init_locks, in_spawn: false, ssl_accesses: ssl_accesses)
       end
 
       emit_ssl_duplex_diagnostics(ssl_accesses)
@@ -477,6 +493,7 @@ module CrystalVerifier::Analysis
       var_types : Hash(String, String),
       escape : EscapeResult,
       imm : ImmutabilityAnalyzer::Result,
+      conf : ConfinementAnalyzer,
       active_locks : Array(String),
       in_spawn : Bool,
       ssl_accesses : Hash(String, Array(AccessSite)),
@@ -485,22 +502,22 @@ module CrystalVerifier::Analysis
         case stmt.kind
         when "sync"
           lock = stmt.lock_name || "@lock"
-          walk_race_stmts(fn, stmt.body, var_types, escape, imm, active_locks + [lock], in_spawn: in_spawn, ssl_accesses: ssl_accesses)
+          walk_race_stmts(fn, stmt.body, var_types, escape, imm, conf, active_locks + [lock], in_spawn: in_spawn, ssl_accesses: ssl_accesses)
           next
         when "spawn"
-          walk_race_stmts(fn, stmt.body, var_types, escape, imm, [] of String, in_spawn: true, ssl_accesses: ssl_accesses)
+          walk_race_stmts(fn, stmt.body, var_types, escape, imm, conf, [] of String, in_spawn: true, ssl_accesses: ssl_accesses)
           next
         end
 
         if cond = stmt.cond
-          walk_race_expr(fn, cond, var_types, escape, imm, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
+          walk_race_expr(fn, cond, var_types, escape, imm, conf, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
         end
         if expr = stmt.expr
-          walk_race_expr(fn, expr, var_types, escape, imm, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
+          walk_race_expr(fn, expr, var_types, escape, imm, conf, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
         end
-        walk_race_stmts(fn, stmt.body, var_types, escape, imm, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
-        walk_race_stmts(fn, stmt.else_body, var_types, escape, imm, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
-        walk_race_stmts(fn, stmt.ensure_body, var_types, escape, imm, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
+        walk_race_stmts(fn, stmt.body, var_types, escape, imm, conf, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
+        walk_race_stmts(fn, stmt.else_body, var_types, escape, imm, conf, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
+        walk_race_stmts(fn, stmt.ensure_body, var_types, escape, imm, conf, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
       end
     end
 
@@ -510,6 +527,7 @@ module CrystalVerifier::Analysis
       var_types : Hash(String, String),
       escape : EscapeResult,
       imm : ImmutabilityAnalyzer::Result,
+      conf : ConfinementAnalyzer,
       active_locks : Array(String),
       in_spawn : Bool,
       ssl_accesses : Hash(String, Array(AccessSite)),
@@ -519,19 +537,19 @@ module CrystalVerifier::Analysis
       if target = expr.target
         method_name = expr.name || ""
         if expr.kind == "call" || expr.kind == "prim"
-          check_receiver_race(fn, target, method_name, expr.span, var_types, escape, imm, active_locks, in_spawn, ssl_accesses)
+          check_receiver_race(fn, target, method_name, expr.span, var_types, escape, imm, conf, active_locks, in_spawn, ssl_accesses)
         end
-        walk_race_expr(fn, target, var_types, escape, imm, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
+        walk_race_expr(fn, target, var_types, escape, imm, conf, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
       end
 
       expr.args.each do |arg|
         arg_locks = is_spawn ? [] of String : active_locks
-        walk_race_expr(fn, arg, var_types, escape, imm, arg_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
+        walk_race_expr(fn, arg, var_types, escape, imm, conf, arg_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
       end
 
       if block = expr.inlined_block
         block_locks = is_spawn ? [] of String : active_locks
-        walk_race_stmts(fn, block, var_types, escape, imm, block_locks, in_spawn: in_spawn || is_spawn, ssl_accesses: ssl_accesses)
+        walk_race_stmts(fn, block, var_types, escape, imm, conf, block_locks, in_spawn: in_spawn || is_spawn, ssl_accesses: ssl_accesses)
       end
     end
 
@@ -543,6 +561,7 @@ module CrystalVerifier::Analysis
       var_types : Hash(String, String),
       escape : EscapeResult,
       imm : ImmutabilityAnalyzer::Result,
+      conf : ConfinementAnalyzer,
       active_locks : Array(String),
       in_spawn : Bool,
       ssl_accesses : Hash(String, Array(AccessSite)),
@@ -558,7 +577,9 @@ module CrystalVerifier::Analysis
 
       # MT002: Unsynchronized shared Hash, Deque, or Set read/iteration/write
       if UNSAFE_COLLECTIONS.includes?(base)
-        unless is_sync || imm.readonly_collections.includes?(recv_key)
+        owner_part, member_part = split_ivar_key(recv_key)
+        is_confined_ivar = !owner_part.empty? && member_part.starts_with?('@') && conf.confined_type?(owner_part)
+        unless is_sync || imm.readonly_collections.includes?(recv_key) || is_confined_ivar
           guard_hint = required_lock ? " without holding #{required_lock}" : " without a lock"
           add_diagnostic(
             code: CODE_COLLECTION_RACE,
