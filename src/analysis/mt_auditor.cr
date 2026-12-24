@@ -1,6 +1,7 @@
 require "../cir"
 require "./escape_analyzer"
 require "./immutability_analyzer"
+require "./lock_propagation"
 
 module CrystalVerifier::Analysis
   # Multi-threaded (-Dpreview_mt) concurrency auditor operating on CIR::Module.
@@ -93,10 +94,11 @@ module CrystalVerifier::Analysis
       escape = analyzer.analyze
       @escape_result = escape
       imm = ImmutabilityAnalyzer.new(@mod).analyze
+      inherited = LockPropagation.new(@mod).compute
 
       emit_channel_alias_diagnostics(escape)
-      audit_multiword_tearing(escape, imm)
-      audit_function_races(escape, imm)
+      audit_multiword_tearing(escape, imm, inherited)
+      audit_function_races(escape, imm, inherited)
 
       @diagnostics.sort_by { |d| {d.span.file, d.span.line, d.span.column, d.code, d.message} }
     end
@@ -302,7 +304,11 @@ module CrystalVerifier::Analysis
     end
 
     # MT001: Multi-word tearing on unsynchronized shared mutable @ivars
-    private def audit_multiword_tearing(escape : EscapeResult, imm : ImmutabilityAnalyzer::Result) : Nil
+    private def audit_multiword_tearing(
+      escape : EscapeResult,
+      imm : ImmutabilityAnalyzer::Result,
+      inherited : Hash(String, Set(String)),
+    ) : Nil
       @mod.types.each do |td|
         next unless escape.shared_type?(td.name)
         next if td.immutable || td.annotations.includes?("Immutable")
@@ -316,7 +322,7 @@ module CrystalVerifier::Analysis
           next unless multi_word_risk?(field.type_name, size)
 
           # Check if all accesses are properly synchronized by a lock.
-          if ivar_fully_synchronized?(td.name, field)
+          if ivar_fully_synchronized?(td.name, field, inherited)
             next
           end
 
@@ -350,7 +356,11 @@ module CrystalVerifier::Analysis
       false
     end
 
-    private def ivar_fully_synchronized?(owner : String, field : CIR::Field) : Bool
+    private def ivar_fully_synchronized?(
+      owner : String,
+      field : CIR::Field,
+      inherited : Hash(String, Set(String)),
+    ) : Bool
       norm = EscapeAnalyzer.normalize_ivar(field.name)
       total_accesses = 0
       unsync_accesses = 0
@@ -359,7 +369,8 @@ module CrystalVerifier::Analysis
         next unless fn.owner == owner
         next if fn.name == "initialize"
         counts = {0, 0}
-        t, u = count_ivar_accesses(fn.body, norm, field.guarded_by, [] of String, counts)
+        init_locks = inherited[fn.id]?.try(&.to_a) || [] of String
+        t, u = count_ivar_accesses(fn.body, norm, field.guarded_by, init_locks, counts)
         total_accesses += t
         unsync_accesses += u
       end
@@ -386,6 +397,10 @@ module CrystalVerifier::Analysis
         if stmt.kind == "sync"
           lock = stmt.lock_name || "@lock"
           total, unsync = count_ivar_accesses(stmt.body, target_ivar, required_lock, active_locks + [lock], {total, unsync})
+          next
+        end
+        if stmt.kind == "spawn"
+          total, unsync = count_ivar_accesses(stmt.body, target_ivar, required_lock, [] of String, {total, unsync})
           next
         end
 
@@ -427,23 +442,30 @@ module CrystalVerifier::Analysis
       if target = expr.target
         total, unsync = count_ivar_accesses_expr(target, target_ivar, required_lock, active_locks, {total, unsync})
       end
+      is_spawn = expr.kind == "call" && expr.name == "spawn"
+      arg_locks = is_spawn ? [] of String : active_locks
       expr.args.each do |arg|
-        total, unsync = count_ivar_accesses_expr(arg, target_ivar, required_lock, active_locks, {total, unsync})
+        total, unsync = count_ivar_accesses_expr(arg, target_ivar, required_lock, arg_locks, {total, unsync})
       end
       if block = expr.inlined_block
-        total, unsync = count_ivar_accesses(block, target_ivar, required_lock, active_locks, {total, unsync})
+        total, unsync = count_ivar_accesses(block, target_ivar, required_lock, arg_locks, {total, unsync})
       end
       {total, unsync}
     end
 
     # MT002 (Collection race), MT003 (Hidden String cache race), MT004 (SSL duplex UB)
-    private def audit_function_races(escape : EscapeResult, imm : ImmutabilityAnalyzer::Result) : Nil
+    private def audit_function_races(
+      escape : EscapeResult,
+      imm : ImmutabilityAnalyzer::Result,
+      inherited : Hash(String, Set(String)),
+    ) : Nil
       ssl_accesses = {} of String => Array(AccessSite)
 
       @mod.functions.each do |fn|
         next if fn.name == "initialize"
         var_types = collect_fn_var_types(fn)
-        walk_race_stmts(fn, fn.body, var_types, escape, imm, [] of String, in_spawn: false, ssl_accesses: ssl_accesses)
+        init_locks = inherited[fn.id]?.try(&.to_a) || [] of String
+        walk_race_stmts(fn, fn.body, var_types, escape, imm, init_locks, in_spawn: false, ssl_accesses: ssl_accesses)
       end
 
       emit_ssl_duplex_diagnostics(ssl_accesses)
@@ -466,7 +488,7 @@ module CrystalVerifier::Analysis
           walk_race_stmts(fn, stmt.body, var_types, escape, imm, active_locks + [lock], in_spawn: in_spawn, ssl_accesses: ssl_accesses)
           next
         when "spawn"
-          walk_race_stmts(fn, stmt.body, var_types, escape, imm, active_locks, in_spawn: true, ssl_accesses: ssl_accesses)
+          walk_race_stmts(fn, stmt.body, var_types, escape, imm, [] of String, in_spawn: true, ssl_accesses: ssl_accesses)
           next
         end
 
@@ -503,11 +525,13 @@ module CrystalVerifier::Analysis
       end
 
       expr.args.each do |arg|
-        walk_race_expr(fn, arg, var_types, escape, imm, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
+        arg_locks = is_spawn ? [] of String : active_locks
+        walk_race_expr(fn, arg, var_types, escape, imm, arg_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
       end
 
       if block = expr.inlined_block
-        walk_race_stmts(fn, block, var_types, escape, imm, active_locks, in_spawn: in_spawn || is_spawn, ssl_accesses: ssl_accesses)
+        block_locks = is_spawn ? [] of String : active_locks
+        walk_race_stmts(fn, block, var_types, escape, imm, block_locks, in_spawn: in_spawn || is_spawn, ssl_accesses: ssl_accesses)
       end
     end
 
@@ -658,7 +682,8 @@ module CrystalVerifier::Analysis
     private def lock_satisfied?(required_lock : String?, active_locks : Array(String)) : Bool
       return false if active_locks.empty?
       if req = required_lock
-        active_locks.includes?(req)
+        norm_req = LockGraph.normalize_lock_name(req)
+        active_locks.any? { |l| LockGraph.normalize_lock_name(l) == norm_req }
       else
         true
       end

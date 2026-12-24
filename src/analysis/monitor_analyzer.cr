@@ -3,6 +3,7 @@ require "../backend/value_lowering"
 require "../frontend/manifest"
 require "./escape_analyzer"
 require "./lock_graph"
+require "./lock_propagation"
 
 module CrystalVerifier::Analysis
   enum MonitorUnlockKind
@@ -124,13 +125,15 @@ module CrystalVerifier::Analysis
     def check_guarded_fields : Array(CIR::Diagnostic)
       diagnostics = [] of CIR::Diagnostic
       seen = Set(Tuple(String, Int32, Int32, String)).new
+      inherited = LockPropagation.new(@mod).compute
 
       @mod.functions.each do |fn|
         next if fn.name == "initialize"
         guarded_map = guarded_fields_for(fn.owner)
         next if guarded_map.empty?
 
-        scan_guarded_stmts(fn, fn.body, guarded_map, [] of String, diagnostics, seen)
+        init_locks = inherited[fn.id]?.try(&.to_a) || [] of String
+        scan_guarded_stmts(fn, fn.body, guarded_map, init_locks, diagnostics, seen)
       end
 
       diagnostics.sort_by! { |d| {d.span.file, d.span.line, d.span.column, d.code, d.message} }
@@ -161,6 +164,20 @@ module CrystalVerifier::Analysis
                          held_self_locks
                        end
           scan_guarded_stmts(fn, stmt.body, guarded_map, next_locks, diagnostics, seen)
+          next
+        end
+
+        if stmt.kind == "spawn"
+          if cond = stmt.cond
+            scan_guarded_expr(fn, cond, guarded_map, held_self_locks, diagnostics, seen)
+          end
+          empty_locks = [] of String
+          if expr = stmt.expr
+            scan_guarded_expr(fn, expr, guarded_map, empty_locks, diagnostics, seen)
+          end
+          scan_guarded_stmts(fn, stmt.body, guarded_map, empty_locks, diagnostics, seen)
+          scan_guarded_stmts(fn, stmt.else_body, guarded_map, held_self_locks, diagnostics, seen)
+          scan_guarded_stmts(fn, stmt.ensure_body, guarded_map, held_self_locks, diagnostics, seen)
           next
         end
 
@@ -218,11 +235,13 @@ module CrystalVerifier::Analysis
       if target = expr.target
         scan_guarded_expr(fn, target, guarded_map, held_self_locks, diagnostics, seen)
       end
+      is_spawn = expr.kind == "call" && expr.name == "spawn"
+      arg_locks = is_spawn ? [] of String : held_self_locks
       expr.args.each do |arg|
-        scan_guarded_expr(fn, arg, guarded_map, held_self_locks, diagnostics, seen)
+        scan_guarded_expr(fn, arg, guarded_map, arg_locks, diagnostics, seen)
       end
       if block = expr.inlined_block
-        scan_guarded_stmts(fn, block, guarded_map, held_self_locks, diagnostics, seen)
+        scan_guarded_stmts(fn, block, guarded_map, arg_locks, diagnostics, seen)
       end
     end
 
