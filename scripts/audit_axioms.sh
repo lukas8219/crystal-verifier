@@ -91,6 +91,8 @@ if [ "${#MODULES[@]}" -gt 0 ]; then
     CHECKER="$LEAN_DIR/.lake/build/bin/lean4checker"
   elif [ -x "$LEAN_DIR/.lake/packages/lean4checker/.lake/build/bin/lean4checker" ]; then
     CHECKER="$LEAN_DIR/.lake/packages/lean4checker/.lake/build/bin/lean4checker"
+  elif [ -x "$ROOT_DIR/lean/.lake/packages/lean4checker/.lake/build/bin/lean4checker" ]; then
+    CHECKER="$ROOT_DIR/lean/.lake/packages/lean4checker/.lake/build/bin/lean4checker"
   else
     CHECKER=""
   fi

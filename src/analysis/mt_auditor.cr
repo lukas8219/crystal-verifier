@@ -70,6 +70,7 @@ module CrystalVerifier::Analysis
     def initialize(
       @mod : CIR::Module,
       extra_shared_roots : Enumerable(String) = [] of String,
+      @use_default_shared_roots : Bool = true,
     )
       @extra_shared_roots = extra_shared_roots.to_a
       @types_by_name = {} of String => CIR::TypeDef
@@ -83,7 +84,11 @@ module CrystalVerifier::Analysis
       @diagnostics = [] of CIR::Diagnostic
       @seen_diags = Set(Tuple(String, String, Int32, Int32, String)).new
 
-      analyzer = EscapeAnalyzer.new(@mod, extra_shared_roots: @extra_shared_roots)
+      analyzer = EscapeAnalyzer.new(
+        @mod,
+        extra_shared_roots: @extra_shared_roots,
+        use_default_shared_roots: @use_default_shared_roots,
+      )
       escape = analyzer.analyze
       @escape_result = escape
 
