@@ -13,6 +13,11 @@ module CrystalVerifier::Analysis
   # - Read-only-after-init collections (MT002 precision): `Hash`, `Deque`, or
   #   `Set` fields on eligible types that are never reassigned or mutated
   #   outside `initialize`, including via local aliases or returned getters.
+  # - Atomic-published copy-on-write snapshots (MT001 precision): eligible
+  #   Class/Struct types held in `Atomic(T)` / `Atomic(T?)` / `Atomic((T | Nil))`
+  #   whose ivar writes occur only inside property setter methods and whose
+  #   published snapshots are never mutated (nor mutated inside `spawn`, after
+  #   `Atomic#set`/`swap`/`compare_and_set`, or after `spawn`/`Channel#send`).
   class ImmutabilityAnalyzer
     UNSAFE_COLLECTIONS = Set{"Hash", "Deque", "Set"}
 
@@ -27,13 +32,77 @@ module CrystalVerifier::Analysis
       "compare_by_identity", "subtract",
     }
 
+    private class CowFlowState
+      property seen_spawn_or_send : Bool
+      property published_vars : Set(String)
+      property alias_edges : Hash(String, Set(String))
+
+      def initialize(
+        @seen_spawn_or_send = false,
+        @published_vars = Set(String).new,
+        @alias_edges = {} of String => Set(String),
+      )
+      end
+
+      def dup : CowFlowState
+        edges = {} of String => Set(String)
+        @alias_edges.each { |k, v| edges[k] = v.dup }
+        CowFlowState.new(
+          seen_spawn_or_send: @seen_spawn_or_send,
+          published_vars: @published_vars.dup,
+          alias_edges: edges,
+        )
+      end
+
+      def merge_from(other : CowFlowState) : Nil
+        @seen_spawn_or_send ||= other.seen_spawn_or_send
+        @published_vars.concat(other.published_vars)
+        other.alias_edges.each do |k, vs|
+          (@alias_edges[k] ||= Set(String).new).concat(vs)
+        end
+      end
+
+      def add_alias(a : String, b : String) : Nil
+        return if a == b
+        (@alias_edges[a] ||= Set(String).new) << b
+        (@alias_edges[b] ||= Set(String).new) << a
+        if @published_vars.includes?(a)
+          mark_published(b)
+        elsif @published_vars.includes?(b)
+          mark_published(a)
+        end
+      end
+
+      def mark_published(root : String) : Nil
+        stack = [root]
+        while cur = stack.pop?
+          next if @published_vars.includes?(cur)
+          @published_vars << cur
+          @alias_edges[cur]?.try &.each do |nbr|
+            stack << nbr unless @published_vars.includes?(nbr)
+          end
+        end
+      end
+
+      def kill_var_on_fresh_alloc(var : String) : Nil
+        @published_vars.delete(var)
+        if nbrs = @alias_edges.delete(var)
+          nbrs.each do |nbr|
+            @alias_edges[nbr]?.try &.delete(var)
+          end
+        end
+      end
+    end
+
     class Result
       getter effectively_immutable_ivars : Set(String)
       getter readonly_collections : Set(String)
+      getter atomic_cow_types : Set(String)
 
       def initialize(
         @effectively_immutable_ivars = Set(String).new,
         @readonly_collections = Set(String).new,
+        @atomic_cow_types = Set(String).new,
       )
       end
 
@@ -62,6 +131,8 @@ module CrystalVerifier::Analysis
     def analyze : Result
       immutable_ivars = Set(String).new
       readonly_cols = Set(String).new
+      atomic_cow = Set(String).new
+      atomic_holders = collect_atomic_holders
 
       @mod.types.each do |td|
         next unless eligible_type?(td)
@@ -84,11 +155,23 @@ module CrystalVerifier::Analysis
             end
           end
         end
+
+        if (holders = atomic_holders[td.name]?) && !holders.empty?
+          target_setters = collect_setter_names(td.name)
+          if atomic_cow_type?(td, holders, target_setters)
+            atomic_cow << td.name
+            td.fields.each do |field|
+              norm = EscapeAnalyzer.normalize_ivar(field.name)
+              immutable_ivars << EscapeAnalyzer.ivar_key(td.name, norm)
+            end
+          end
+        end
       end
 
       Result.new(
         effectively_immutable_ivars: immutable_ivars,
         readonly_collections: readonly_cols,
+        atomic_cow_types: atomic_cow,
       )
     end
 
@@ -661,6 +744,1502 @@ module CrystalVerifier::Analysis
       tname = target.name || ""
       base_name = EscapeAnalyzer.base_type_name(tname)
       base_name == "Channel" || base_name.ends_with?("::Channel")
+    end
+
+    # Maps resolved snapshot type name `T` -> owner -> set of normalized
+    # `Atomic(T)` / `Atomic(T?)` / `Atomic((T | Nil))` ivar names.
+    private def collect_atomic_holders : Hash(String, Hash(String, Set(String)))
+      holders = {} of String => Hash(String, Set(String))
+
+      @mod.types.each do |td|
+        td.fields.each do |field|
+          extract_atomic_inner_types(field.type_name).each do |inner|
+            if target_type = resolve_atomic_target(inner)
+              norm = EscapeAnalyzer.normalize_ivar(field.name)
+              by_owner = (holders[target_type] ||= {} of String => Set(String))
+              (by_owner[td.name] ||= Set(String).new) << norm
+            end
+          end
+        end
+      end
+
+      holders
+    end
+
+    private def extract_atomic_inner_types(type_name : String) : Array(String)
+      inners = [] of String
+      EscapeAnalyzer.unwrap_union_members(type_name).each do |member|
+        cleaned = member.strip.lstrip(':')
+        next unless cleaned.starts_with?("Atomic(") && cleaned.ends_with?(')')
+        next unless balanced_outer_call?(cleaned, "Atomic(".size - 1)
+
+        arg = cleaned["Atomic(".size...-1].strip
+        non_nil = EscapeAnalyzer.unwrap_union_members(arg)
+          .map { |m| m.strip.lstrip(':') }
+          .reject { |m| m.empty? || m == "Nil" }
+        inners << non_nil.first if non_nil.size == 1
+      end
+      inners
+    end
+
+    private def balanced_outer_call?(str : String, open_idx : Int32) : Bool
+      depth = 0
+      str.each_char_with_index do |ch, i|
+        next if i < open_idx
+        case ch
+        when '(', '[', '{'
+          depth += 1
+        when ')', ']', '}'
+          depth -= 1
+          return i == str.size - 1 if depth == 0
+        end
+      end
+      false
+    end
+
+    private def resolve_atomic_target(inner : String) : String?
+      return inner if @types_by_name.has_key?(inner)
+
+      suffix = "::#{inner}"
+      matches = @types_by_name.keys.select { |name| name.ends_with?(suffix) }
+      matches.size == 1 ? matches.first : nil
+    end
+
+    private def resolved_matches_type?(member : String, target_type : String) : Bool
+      base = EscapeAnalyzer.base_type_name(member).lstrip(':')
+      return true if base == target_type
+      resolve_atomic_target(base) == target_type
+    end
+
+    private def setter_call_name?(name : String) : Bool
+      return false unless name.ends_with?('=')
+      !name.in?("==", "!=", "===", "<=", ">=")
+    end
+
+    private def property_setter_method_name?(name : String) : Bool
+      setter_call_name?(name) && name != "[]="
+    end
+
+    private def mutating_call_on_snapshot?(name : String) : Bool
+      return true if setter_call_name?(name)
+      return true if name.ends_with?('!') && name != "not_nil!"
+      COLLECTION_MUTATING_METHODS.includes?(name)
+    end
+
+    private def collect_setter_names(owner : String) : Set(String)
+      setters = Set(String).new
+      if funcs = @funcs_by_owner[owner]?
+        funcs.each do |fn|
+          setters << fn.name if setter_call_name?(fn.name)
+        end
+      end
+      setters
+    end
+
+    private def only_setter_ivar_writes?(owner : String) : Bool
+      funcs = @funcs_by_owner[owner]?
+      return true unless funcs
+
+      funcs.each do |fn|
+        next if fn.name == "initialize"
+        next if property_setter_method_name?(fn.name)
+
+        writes = Set(String).new
+        collect_ivar_writes_stmts(fn.body, writes)
+        return false unless writes.empty?
+        self_aliases = collect_self_aliases(fn.body)
+        return false if stmts_call_setter_on_self?(fn.body, self_aliases)
+      end
+
+      true
+    end
+
+    private def collect_self_aliases(stmts : Array(CIR::Stmt)) : Set(String)
+      aliases = Set{"self"}
+      changed = true
+      while changed
+        changed = scan_self_aliases_stmts(stmts, aliases)
+      end
+      aliases
+    end
+
+    private def scan_self_aliases_stmts(stmts : Array(CIR::Stmt), aliases : Set(String)) : Bool
+      changed = false
+      stmts.each do |stmt|
+        if stmt.kind == "assign" && (target = stmt.target) && (expr = stmt.expr)
+          if local_var_name?(target) && !aliases.includes?(target)
+            if expr_aliases_self?(expr, aliases)
+              aliases << target
+              changed = true
+            end
+          end
+        end
+        if cond = stmt.cond
+          changed = true if scan_self_aliases_expr(cond, aliases)
+        end
+        if expr = stmt.expr
+          changed = true if scan_self_aliases_expr(expr, aliases)
+        end
+        changed = true if scan_self_aliases_stmts(stmt.body, aliases)
+        changed = true if scan_self_aliases_stmts(stmt.else_body, aliases)
+        changed = true if scan_self_aliases_stmts(stmt.ensure_body, aliases)
+      end
+      changed
+    end
+
+    private def scan_self_aliases_expr(expr : CIR::Expr, aliases : Set(String)) : Bool
+      changed = false
+      if target = expr.target
+        changed = true if scan_self_aliases_expr(target, aliases)
+      end
+      expr.args.each do |arg|
+        changed = true if scan_self_aliases_expr(arg, aliases)
+      end
+      if block = expr.inlined_block
+        changed = true if scan_self_aliases_stmts(block, aliases)
+      end
+      changed
+    end
+
+    private def expr_aliases_self?(expr : CIR::Expr, aliases : Set(String)) : Bool
+      case expr.kind
+      when "self"
+        true
+      when "var"
+        if name = expr.name
+          aliases.includes?(name)
+        else
+          false
+        end
+      when "prim"
+        case expr.op
+        when CIR::PrimOp::NotNilChecked,
+             CIR::PrimOp::UnionDowncastChecked,
+             CIR::PrimOp::UnionDowncastNilable
+          inner = expr.target || expr.args.first?
+          inner ? expr_aliases_self?(inner, aliases) : false
+        else
+          false
+        end
+      when "call"
+        if expr.name == "not_nil!" || expr.name == "as"
+          expr.target.try { |t| expr_aliases_self?(t, aliases) } || false
+        else
+          false
+        end
+      when "if"
+        expr.args.any? { |b| expr_aliases_self?(b, aliases) }
+      else
+        false
+      end
+    end
+
+    private def stmts_call_setter_on_self?(stmts : Array(CIR::Stmt), self_aliases : Set(String)) : Bool
+      stmts.each do |stmt|
+        if cond = stmt.cond
+          return true if expr_calls_setter_on_self?(cond, self_aliases)
+        end
+        if expr = stmt.expr
+          return true if expr_calls_setter_on_self?(expr, self_aliases)
+        end
+        return true if stmts_call_setter_on_self?(stmt.body, self_aliases)
+        return true if stmts_call_setter_on_self?(stmt.else_body, self_aliases)
+        return true if stmts_call_setter_on_self?(stmt.ensure_body, self_aliases)
+      end
+      false
+    end
+
+    private def expr_calls_setter_on_self?(expr : CIR::Expr, self_aliases : Set(String)) : Bool
+      if expr.kind == "call" && (name = expr.name) && setter_call_name?(name)
+        target = expr.target
+        if target.nil? || target.kind == "self" || (target.kind == "var" && (tname = target.name) && self_aliases.includes?(tname))
+          return true
+        end
+      end
+      if target = expr.target
+        return true if expr_calls_setter_on_self?(target, self_aliases)
+      end
+      expr.args.each do |arg|
+        return true if expr_calls_setter_on_self?(arg, self_aliases)
+      end
+      if block = expr.inlined_block
+        return true if stmts_call_setter_on_self?(block, self_aliases)
+      end
+      false
+    end
+
+    private def atomic_cow_type?(
+      td : CIR::TypeDef,
+      atomic_ivars : Hash(String, Set(String)),
+      target_setters : Set(String),
+    ) : Bool
+      return false if atomic_ivars.empty?
+      return false unless only_setter_ivar_writes?(td.name)
+
+      snapshot_getters = collect_snapshot_getters(td.name, atomic_ivars)
+      published_ivars = collect_published_ivars(td.name, atomic_ivars)
+      mutated_params, published_params = collect_cow_param_summaries(td.name, atomic_ivars, target_setters)
+      @mod.functions.none? do |fn|
+        fn_has_unsafe_atomic_cow_use?(
+          fn, td.name, atomic_ivars, snapshot_getters, target_setters,
+          published_ivars, mutated_params, published_params
+        )
+      end
+    end
+
+    # Fixed-point discovery of methods returning a published snapshot from
+    # `Atomic(T)#get`, `Atomic(T)#swap`, or another snapshot getter.
+    private def collect_snapshot_getters(
+      target_type : String,
+      atomic_ivars : Hash(String, Set(String)),
+    ) : Hash(String, Set(String))
+      getters = {} of String => Set(String)
+
+      changed = true
+      while changed
+        changed = false
+        @mod.functions.each do |fn|
+          next if fn.name == "initialize"
+          next if getters[fn.owner]?.try(&.includes?(fn.name))
+
+          var_types = collect_var_types(fn)
+          atomic_locals = collect_atomic_locals(fn, target_type, atomic_ivars, var_types)
+          published_locals = collect_published_snapshot_locals(
+            fn, target_type, atomic_ivars, atomic_locals, getters, var_types
+          )
+
+          if fn_returns_snapshot?(
+               fn, target_type, atomic_ivars, atomic_locals, getters, published_locals, var_types
+             )
+            (getters[fn.owner] ||= Set(String).new) << fn.name
+            changed = true
+          end
+        end
+      end
+
+      getters
+    end
+
+    private def collect_atomic_locals(
+      fn : CIR::Function,
+      target_type : String,
+      atomic_ivars : Hash(String, Set(String)),
+      var_types : Hash(String, String),
+    ) : Set(String)
+      locals = Set(String).new
+      var_types.each do |name, tname|
+        next unless local_var_name?(name)
+        if expr_type_matches_atomic?(tname, target_type)
+          locals << name
+        end
+      end
+
+      changed = true
+      while changed
+        changed = scan_atomic_locals_stmts(fn, fn.body, target_type, atomic_ivars, locals, var_types)
+      end
+      locals
+    end
+
+    private def scan_atomic_locals_stmts(
+      fn : CIR::Function,
+      stmts : Array(CIR::Stmt),
+      target_type : String,
+      atomic_ivars : Hash(String, Set(String)),
+      locals : Set(String),
+      var_types : Hash(String, String),
+    ) : Bool
+      changed = false
+      stmts.each do |stmt|
+        if stmt.kind == "assign" && (target = stmt.target) && (expr = stmt.expr)
+          if local_var_name?(target) && !locals.includes?(target)
+            if atomic_holder_expr?(fn, expr, target_type, atomic_ivars, locals, var_types)
+              locals << target
+              changed = true
+            end
+          end
+        end
+        if cond = stmt.cond
+          changed = true if scan_atomic_locals_expr(fn, cond, target_type, atomic_ivars, locals, var_types)
+        end
+        if expr = stmt.expr
+          changed = true if scan_atomic_locals_expr(fn, expr, target_type, atomic_ivars, locals, var_types)
+        end
+        changed = true if scan_atomic_locals_stmts(fn, stmt.body, target_type, atomic_ivars, locals, var_types)
+        changed = true if scan_atomic_locals_stmts(fn, stmt.else_body, target_type, atomic_ivars, locals, var_types)
+        changed = true if scan_atomic_locals_stmts(fn, stmt.ensure_body, target_type, atomic_ivars, locals, var_types)
+      end
+      changed
+    end
+
+    private def scan_atomic_locals_expr(
+      fn : CIR::Function,
+      expr : CIR::Expr,
+      target_type : String,
+      atomic_ivars : Hash(String, Set(String)),
+      locals : Set(String),
+      var_types : Hash(String, String),
+    ) : Bool
+      changed = false
+      if target = expr.target
+        changed = true if scan_atomic_locals_expr(fn, target, target_type, atomic_ivars, locals, var_types)
+      end
+      expr.args.each do |arg|
+        changed = true if scan_atomic_locals_expr(fn, arg, target_type, atomic_ivars, locals, var_types)
+      end
+      if block = expr.inlined_block
+        changed = true if scan_atomic_locals_stmts(fn, block, target_type, atomic_ivars, locals, var_types)
+      end
+      changed
+    end
+
+    private def expr_type_matches_atomic?(type_name : String, target_type : String) : Bool
+      extract_atomic_inner_types(type_name).any? do |inner|
+        resolve_atomic_target(inner) == target_type
+      end
+    end
+
+    private def atomic_holder_expr?(
+      fn : CIR::Function,
+      expr : CIR::Expr,
+      target_type : String,
+      atomic_ivars : Hash(String, Set(String)),
+      atomic_locals : Set(String),
+      var_types : Hash(String, String),
+    ) : Bool
+      case expr.kind
+      when "ivar"
+        if name = expr.name
+          norm = EscapeAnalyzer.normalize_ivar(name)
+          return true if atomic_ivars[fn.owner]?.try(&.includes?(norm))
+        end
+        if resolved = resolve_expr_type(expr, var_types)
+          return expr_type_matches_atomic?(resolved, target_type)
+        end
+        false
+      when "var"
+        if name = expr.name
+          return true if atomic_locals.includes?(name)
+        end
+        if resolved = resolve_expr_type(expr, var_types)
+          return expr_type_matches_atomic?(resolved, target_type)
+        end
+        false
+      when "prim"
+        case expr.op
+        when CIR::PrimOp::NotNilChecked,
+             CIR::PrimOp::UnionDowncastChecked,
+             CIR::PrimOp::UnionDowncastNilable
+          if inner = expr.target || expr.args.first?
+            atomic_holder_expr?(fn, inner, target_type, atomic_ivars, atomic_locals, var_types)
+          else
+            false
+          end
+        else
+          false
+        end
+      when "call"
+        name = expr.name || return false
+        if name == "not_nil!" || name == "as"
+          if target = expr.target
+            return atomic_holder_expr?(fn, target, target_type, atomic_ivars, atomic_locals, var_types)
+          end
+          return false
+        end
+        if resolved = resolve_expr_type(expr, var_types)
+          return true if expr_type_matches_atomic?(resolved, target_type)
+        end
+        false
+      else
+        if resolved = resolve_expr_type(expr, var_types)
+          expr_type_matches_atomic?(resolved, target_type)
+        else
+          false
+        end
+      end
+    end
+
+    private def collect_published_snapshot_locals(
+      fn : CIR::Function,
+      target_type : String,
+      atomic_ivars : Hash(String, Set(String)),
+      atomic_locals : Set(String),
+      snapshot_getters : Hash(String, Set(String)),
+      var_types : Hash(String, String),
+    ) : Set(String)
+      locals = Set(String).new
+      changed = true
+      while changed
+        changed = scan_published_locals_stmts(
+          fn, fn.body, target_type, atomic_ivars, atomic_locals, snapshot_getters, locals, var_types
+        )
+      end
+      locals
+    end
+
+    private def scan_published_locals_stmts(
+      fn : CIR::Function,
+      stmts : Array(CIR::Stmt),
+      target_type : String,
+      atomic_ivars : Hash(String, Set(String)),
+      atomic_locals : Set(String),
+      snapshot_getters : Hash(String, Set(String)),
+      published_locals : Set(String),
+      var_types : Hash(String, String),
+    ) : Bool
+      changed = false
+      stmts.each do |stmt|
+        if stmt.kind == "assign" && (target = stmt.target) && (expr = stmt.expr)
+          if local_var_name?(target) && !published_locals.includes?(target)
+            if expr_is_published_snapshot?(
+                 fn, expr, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+               )
+              published_locals << target
+              changed = true
+            end
+          end
+        end
+        if cond = stmt.cond
+          changed = true if scan_published_locals_expr(
+                              fn, cond, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+                            )
+        end
+        if expr = stmt.expr
+          changed = true if scan_published_locals_expr(
+                              fn, expr, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+                            )
+        end
+        changed = true if scan_published_locals_stmts(
+                            fn, stmt.body, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+                          )
+        changed = true if scan_published_locals_stmts(
+                            fn, stmt.else_body, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+                          )
+        changed = true if scan_published_locals_stmts(
+                            fn, stmt.ensure_body, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+                          )
+      end
+      changed
+    end
+
+    private def scan_published_locals_expr(
+      fn : CIR::Function,
+      expr : CIR::Expr,
+      target_type : String,
+      atomic_ivars : Hash(String, Set(String)),
+      atomic_locals : Set(String),
+      snapshot_getters : Hash(String, Set(String)),
+      published_locals : Set(String),
+      var_types : Hash(String, String),
+    ) : Bool
+      changed = false
+      if target = expr.target
+        changed = true if scan_published_locals_expr(
+                            fn, target, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+                          )
+      end
+      expr.args.each do |arg|
+        changed = true if scan_published_locals_expr(
+                            fn, arg, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+                          )
+      end
+      if block = expr.inlined_block
+        changed = true if scan_published_locals_stmts(
+                            fn, block, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+                          )
+      end
+      changed
+    end
+
+    private def expr_is_published_snapshot?(
+      fn : CIR::Function,
+      expr : CIR::Expr,
+      target_type : String,
+      atomic_ivars : Hash(String, Set(String)),
+      atomic_locals : Set(String),
+      snapshot_getters : Hash(String, Set(String)),
+      published_locals : Set(String),
+      var_types : Hash(String, String),
+    ) : Bool
+      case expr.kind
+      when "var"
+        if name = expr.name
+          published_locals.includes?(name)
+        else
+          false
+        end
+      when "prim"
+        case expr.op
+        when CIR::PrimOp::NotNilChecked,
+             CIR::PrimOp::UnionDowncastChecked,
+             CIR::PrimOp::UnionDowncastNilable
+          if inner = expr.target || expr.args.first?
+            expr_is_published_snapshot?(
+              fn, inner, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+            )
+          else
+            false
+          end
+        else
+          false
+        end
+      when "call"
+        name = expr.name || return false
+        if name == "not_nil!" || name == "as"
+          if target = expr.target
+            return expr_is_published_snapshot?(
+              fn, target, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+            )
+          end
+          return false
+        end
+
+        if name == "get" || name == "swap" || name == "set" || name == "lazy_set"
+          if target = expr.target
+            if atomic_holder_expr?(fn, target, target_type, atomic_ivars, atomic_locals, var_types)
+              return true
+            end
+          end
+        end
+
+        snapshot_getters.each do |getter_owner, method_names|
+          next unless method_names.includes?(name)
+          if target = expr.target
+            return true if type_matches_owner?(fn, target, getter_owner, var_types)
+          else
+            return true if fn.owner == getter_owner
+          end
+        end
+
+        if (block = expr.inlined_block) && !spawn_expr?(expr) && !execution_context_expr?(expr)
+          return true if tail_returns_snapshot?(
+                           fn, block, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+                         )
+        end
+
+        false
+      when "if"
+        expr.args.any? do |branch|
+          expr_is_published_snapshot?(
+            fn, branch, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+          )
+        end
+      when "block"
+        if block = expr.inlined_block
+          tail_returns_snapshot?(
+            fn, block, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+          )
+        else
+          false
+        end
+      else
+        false
+      end
+    end
+
+    private def fn_returns_snapshot?(
+      fn : CIR::Function,
+      target_type : String,
+      atomic_ivars : Hash(String, Set(String)),
+      atomic_locals : Set(String),
+      snapshot_getters : Hash(String, Set(String)),
+      published_locals : Set(String),
+      var_types : Hash(String, String),
+    ) : Bool
+      return true if has_explicit_snapshot_return?(
+                       fn, fn.body, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+                     )
+      tail_returns_snapshot?(
+        fn, fn.body, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+      )
+    end
+
+    private def has_explicit_snapshot_return?(
+      fn : CIR::Function,
+      stmts : Array(CIR::Stmt),
+      target_type : String,
+      atomic_ivars : Hash(String, Set(String)),
+      atomic_locals : Set(String),
+      snapshot_getters : Hash(String, Set(String)),
+      published_locals : Set(String),
+      var_types : Hash(String, String),
+    ) : Bool
+      stmts.each do |stmt|
+        if stmt.kind == "return"
+          if expr = stmt.expr
+            return true if expr_is_published_snapshot?(
+                             fn, expr, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+                           )
+          end
+        end
+        if cond = stmt.cond
+          return true if expr_has_explicit_snapshot_return?(
+                           fn, cond, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+                         )
+        end
+        if expr = stmt.expr
+          return true if expr_has_explicit_snapshot_return?(
+                           fn, expr, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+                         )
+        end
+        return true if has_explicit_snapshot_return?(
+                         fn, stmt.body, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+                       )
+        return true if has_explicit_snapshot_return?(
+                         fn, stmt.else_body, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+                       )
+        return true if has_explicit_snapshot_return?(
+                         fn, stmt.ensure_body, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+                       )
+      end
+      false
+    end
+
+    private def expr_has_explicit_snapshot_return?(
+      fn : CIR::Function,
+      expr : CIR::Expr,
+      target_type : String,
+      atomic_ivars : Hash(String, Set(String)),
+      atomic_locals : Set(String),
+      snapshot_getters : Hash(String, Set(String)),
+      published_locals : Set(String),
+      var_types : Hash(String, String),
+    ) : Bool
+      if target = expr.target
+        return true if expr_has_explicit_snapshot_return?(
+                         fn, target, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+                       )
+      end
+      expr.args.each do |arg|
+        return true if expr_has_explicit_snapshot_return?(
+                         fn, arg, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+                       )
+      end
+      if block = expr.inlined_block
+        return true if has_explicit_snapshot_return?(
+                         fn, block, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+                       )
+      end
+      false
+    end
+
+    private def tail_returns_snapshot?(
+      fn : CIR::Function,
+      stmts : Array(CIR::Stmt),
+      target_type : String,
+      atomic_ivars : Hash(String, Set(String)),
+      atomic_locals : Set(String),
+      snapshot_getters : Hash(String, Set(String)),
+      published_locals : Set(String),
+      var_types : Hash(String, String),
+    ) : Bool
+      last = stmts.last?
+      return false unless last
+
+      case last.kind
+      when "expr", "return", "assign"
+        if expr = last.expr
+          return expr_is_published_snapshot?(
+            fn, expr, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+          )
+        end
+        false
+      when "if", "try_ensure"
+        tail_returns_snapshot?(
+          fn, last.body, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+        ) || tail_returns_snapshot?(
+          fn, last.else_body, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+        )
+      when "sync"
+        tail_returns_snapshot?(
+          fn, last.body, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+        )
+      else
+        false
+      end
+    end
+
+    private def collect_published_ivars(
+      target_type : String,
+      atomic_ivars : Hash(String, Set(String)),
+    ) : Hash(String, Set(String))
+      result = {} of String => Set(String)
+      @mod.functions.each do |fn|
+        var_types = collect_var_types(fn)
+        atomic_locals = collect_atomic_locals(fn, target_type, atomic_ivars, var_types)
+        scan_published_ivars_stmts(fn, fn.body, target_type, atomic_ivars, atomic_locals, var_types, result)
+      end
+      result
+    end
+
+    private def scan_published_ivars_stmts(
+      fn : CIR::Function,
+      stmts : Array(CIR::Stmt),
+      target_type : String,
+      atomic_ivars : Hash(String, Set(String)),
+      atomic_locals : Set(String),
+      var_types : Hash(String, String),
+      result : Hash(String, Set(String)),
+    ) : Nil
+      stmts.each do |stmt|
+        if cond = stmt.cond
+          scan_published_ivars_expr(fn, cond, target_type, atomic_ivars, atomic_locals, var_types, result)
+        end
+        if expr = stmt.expr
+          scan_published_ivars_expr(fn, expr, target_type, atomic_ivars, atomic_locals, var_types, result)
+        end
+        scan_published_ivars_stmts(fn, stmt.body, target_type, atomic_ivars, atomic_locals, var_types, result)
+        scan_published_ivars_stmts(fn, stmt.else_body, target_type, atomic_ivars, atomic_locals, var_types, result)
+        scan_published_ivars_stmts(fn, stmt.ensure_body, target_type, atomic_ivars, atomic_locals, var_types, result)
+      end
+    end
+
+    private def scan_published_ivars_expr(
+      fn : CIR::Function,
+      expr : CIR::Expr,
+      target_type : String,
+      atomic_ivars : Hash(String, Set(String)),
+      atomic_locals : Set(String),
+      var_types : Hash(String, String),
+      result : Hash(String, Set(String)),
+    ) : Nil
+      if target = expr.target
+        scan_published_ivars_expr(fn, target, target_type, atomic_ivars, atomic_locals, var_types, result)
+      end
+      expr.args.each do |arg|
+        scan_published_ivars_expr(fn, arg, target_type, atomic_ivars, atomic_locals, var_types, result)
+      end
+      if published_arg = atomic_publish_arg(fn, expr, target_type, atomic_ivars, atomic_locals, var_types)
+        keys = collect_var_or_ivar_keys(published_arg)
+        keys.each do |key|
+          if key.starts_with?('@')
+            (result[fn.owner] ||= Set(String).new) << key
+          end
+        end
+      end
+      if block = expr.inlined_block
+        scan_published_ivars_stmts(fn, block, target_type, atomic_ivars, atomic_locals, var_types, result)
+      end
+    end
+
+    private def collect_cow_param_summaries(
+      target_type : String,
+      atomic_ivars : Hash(String, Set(String)),
+      target_setters : Set(String),
+    ) : Tuple(Hash(Tuple(String, String), Set(Int32)), Hash(Tuple(String, String), Set(Int32)))
+      mutated = {} of Tuple(String, String) => Set(Int32)
+      published = {} of Tuple(String, String) => Set(Int32)
+
+      contexts = @mod.functions.map do |fn|
+        var_types = collect_var_types(fn)
+        atomic_locals = collect_atomic_locals(fn, target_type, atomic_ivars, var_types)
+        aliases = {} of String => Set(Int32)
+        fn.params.each_with_index do |p, idx|
+          next if p.name.empty? || p.name.starts_with?('@')
+          (aliases[p.name] ||= Set(Int32).new) << idx
+        end
+        collect_param_aliases_fixed_point(fn.body, aliases)
+        {fn, var_types, atomic_locals, aliases}
+      end
+
+      changed = true
+      while changed
+        changed = false
+        contexts.each do |fn, var_types, atomic_locals, aliases|
+          key = {fn.owner, fn.name}
+          mut_set = (mutated[key] ||= Set(Int32).new)
+          pub_set = (published[key] ||= Set(Int32).new)
+          before_mut = mut_set.size
+          before_pub = pub_set.size
+
+          scan_param_effects_stmts(
+            fn, fn.body, target_type, atomic_ivars, atomic_locals, target_setters,
+            var_types, aliases, mutated, published, mut_set, pub_set
+          )
+
+          changed = true if mut_set.size != before_mut || pub_set.size != before_pub
+        end
+      end
+
+      mutated.reject! { |_, s| s.empty? }
+      published.reject! { |_, s| s.empty? }
+      {mutated, published}
+    end
+
+    private def collect_param_aliases_fixed_point(
+      stmts : Array(CIR::Stmt),
+      aliases : Hash(String, Set(Int32)),
+    ) : Nil
+      changed = true
+      while changed
+        changed = scan_param_aliases_stmts(stmts, aliases)
+      end
+    end
+
+    private def scan_param_aliases_stmts(
+      stmts : Array(CIR::Stmt),
+      aliases : Hash(String, Set(Int32)),
+    ) : Bool
+      changed = false
+      stmts.each do |stmt|
+        if stmt.kind == "assign" && (target = stmt.target) && (expr = stmt.expr)
+          if local_var_name?(target)
+            rhs_keys = collect_var_or_ivar_keys(expr)
+            rhs_keys.each do |rk|
+              if idxs = aliases[rk]?
+                dst = (aliases[target] ||= Set(Int32).new)
+                before = dst.size
+                dst.concat(idxs)
+                changed = true if dst.size != before
+              end
+            end
+          end
+        end
+        if cond = stmt.cond
+          changed = true if scan_param_aliases_expr(cond, aliases)
+        end
+        if expr = stmt.expr
+          changed = true if scan_param_aliases_expr(expr, aliases)
+        end
+        changed = true if scan_param_aliases_stmts(stmt.body, aliases)
+        changed = true if scan_param_aliases_stmts(stmt.else_body, aliases)
+        changed = true if scan_param_aliases_stmts(stmt.ensure_body, aliases)
+      end
+      changed
+    end
+
+    private def scan_param_aliases_expr(
+      expr : CIR::Expr,
+      aliases : Hash(String, Set(Int32)),
+    ) : Bool
+      changed = false
+      if target = expr.target
+        changed = true if scan_param_aliases_expr(target, aliases)
+      end
+      expr.args.each do |arg|
+        changed = true if scan_param_aliases_expr(arg, aliases)
+      end
+      if block = expr.inlined_block
+        changed = true if scan_param_aliases_stmts(block, aliases)
+      end
+      changed
+    end
+
+    private def scan_param_effects_stmts(
+      fn : CIR::Function,
+      stmts : Array(CIR::Stmt),
+      target_type : String,
+      atomic_ivars : Hash(String, Set(String)),
+      atomic_locals : Set(String),
+      target_setters : Set(String),
+      var_types : Hash(String, String),
+      aliases : Hash(String, Set(Int32)),
+      all_mutated : Hash(Tuple(String, String), Set(Int32)),
+      all_published : Hash(Tuple(String, String), Set(Int32)),
+      cur_mut : Set(Int32),
+      cur_pub : Set(Int32),
+    ) : Nil
+      stmts.each do |stmt|
+        if cond = stmt.cond
+          scan_param_effects_expr(
+            fn, cond, target_type, atomic_ivars, atomic_locals, target_setters,
+            var_types, aliases, all_mutated, all_published, cur_mut, cur_pub
+          )
+        end
+        if expr = stmt.expr
+          scan_param_effects_expr(
+            fn, expr, target_type, atomic_ivars, atomic_locals, target_setters,
+            var_types, aliases, all_mutated, all_published, cur_mut, cur_pub
+          )
+        end
+        scan_param_effects_stmts(
+          fn, stmt.body, target_type, atomic_ivars, atomic_locals, target_setters,
+          var_types, aliases, all_mutated, all_published, cur_mut, cur_pub
+        )
+        scan_param_effects_stmts(
+          fn, stmt.else_body, target_type, atomic_ivars, atomic_locals, target_setters,
+          var_types, aliases, all_mutated, all_published, cur_mut, cur_pub
+        )
+        scan_param_effects_stmts(
+          fn, stmt.ensure_body, target_type, atomic_ivars, atomic_locals, target_setters,
+          var_types, aliases, all_mutated, all_published, cur_mut, cur_pub
+        )
+      end
+    end
+
+    private def scan_param_effects_expr(
+      fn : CIR::Function,
+      expr : CIR::Expr,
+      target_type : String,
+      atomic_ivars : Hash(String, Set(String)),
+      atomic_locals : Set(String),
+      target_setters : Set(String),
+      var_types : Hash(String, String),
+      aliases : Hash(String, Set(Int32)),
+      all_mutated : Hash(Tuple(String, String), Set(Int32)),
+      all_published : Hash(Tuple(String, String), Set(Int32)),
+      cur_mut : Set(Int32),
+      cur_pub : Set(Int32),
+    ) : Nil
+      if target = expr.target
+        scan_param_effects_expr(
+          fn, target, target_type, atomic_ivars, atomic_locals, target_setters,
+          var_types, aliases, all_mutated, all_published, cur_mut, cur_pub
+        )
+      end
+      expr.args.each do |arg|
+        scan_param_effects_expr(
+          fn, arg, target_type, atomic_ivars, atomic_locals, target_setters,
+          var_types, aliases, all_mutated, all_published, cur_mut, cur_pub
+        )
+      end
+
+      if expr.kind == "call" && (name = expr.name)
+        if setter_call_name?(name) &&
+           call_targets_type?(fn, expr, target_type, target_setters, var_types)
+          if recv = expr.target
+            collect_var_or_ivar_keys(recv).each do |rk|
+              if idxs = aliases[rk]?
+                cur_mut.concat(idxs)
+              end
+            end
+          end
+        end
+
+        if published_arg = atomic_publish_arg(fn, expr, target_type, atomic_ivars, atomic_locals, var_types)
+          collect_var_or_ivar_keys(published_arg).each do |ak|
+            if idxs = aliases[ak]?
+              cur_pub.concat(idxs)
+            end
+          end
+        end
+
+        expr.args.each_with_index do |arg, idx|
+          if callee_mutates_param?(fn, expr, name, idx, var_types, all_mutated)
+            collect_var_or_ivar_keys(arg).each do |ak|
+              if p_idxs = aliases[ak]?
+                cur_mut.concat(p_idxs)
+              end
+            end
+          end
+          if callee_publishes_param?(fn, expr, name, idx, var_types, all_published)
+            collect_var_or_ivar_keys(arg).each do |ak|
+              if p_idxs = aliases[ak]?
+                cur_pub.concat(p_idxs)
+              end
+            end
+          end
+        end
+      end
+
+      if block = expr.inlined_block
+        scan_param_effects_stmts(
+          fn, block, target_type, atomic_ivars, atomic_locals, target_setters,
+          var_types, aliases, all_mutated, all_published, cur_mut, cur_pub
+        )
+      end
+    end
+
+    private def callee_mutates_param?(
+      fn : CIR::Function,
+      expr : CIR::Expr,
+      method_name : String,
+      arg_idx : Int32,
+      var_types : Hash(String, String),
+      mutated_params : Hash(Tuple(String, String), Set(Int32)),
+    ) : Bool
+      return false if mutated_params.empty?
+      target = expr.target
+      if target.nil? || target.kind == "self" || (target.kind == "var" && target.name == "self")
+        return true if mutated_params[{fn.owner, method_name}]?.try(&.includes?(arg_idx))
+        if target.nil?
+          return true if mutated_params[{"Program", method_name}]?.try(&.includes?(arg_idx))
+          return true if mutated_params[{"", method_name}]?.try(&.includes?(arg_idx))
+          mutated_params.each do |(owner, mname), idxs|
+            return true if mname == method_name && idxs.includes?(arg_idx)
+          end
+        end
+        return false
+      end
+
+      recv_type = resolve_expr_type(target, var_types)
+      if recv_type && !recv_type.empty? && recv_type != "Unknown"
+        EscapeAnalyzer.unwrap_union_members(recv_type).each do |member|
+          next if member == "Nil"
+          base = EscapeAnalyzer.base_type_name(member).lstrip(':')
+          return true if mutated_params[{base, method_name}]?.try(&.includes?(arg_idx))
+          return true if mutated_params[{member, method_name}]?.try(&.includes?(arg_idx))
+          if resolved = resolve_atomic_target(base)
+            return true if mutated_params[{resolved, method_name}]?.try(&.includes?(arg_idx))
+          end
+        end
+        return false
+      end
+
+      if tname = target.name
+        return true if mutated_params[{tname, method_name}]?.try(&.includes?(arg_idx))
+        if resolved = resolve_atomic_target(tname)
+          return true if mutated_params[{resolved, method_name}]?.try(&.includes?(arg_idx))
+        end
+      end
+
+      mutated_params.any? do |(_, mname), idxs|
+        mname == method_name && idxs.includes?(arg_idx)
+      end
+    end
+
+    private def callee_publishes_param?(
+      fn : CIR::Function,
+      expr : CIR::Expr,
+      method_name : String,
+      arg_idx : Int32,
+      var_types : Hash(String, String),
+      published_params : Hash(Tuple(String, String), Set(Int32)),
+    ) : Bool
+      return false if published_params.empty?
+      target = expr.target
+      if target.nil? || target.kind == "self" || (target.kind == "var" && target.name == "self")
+        return true if published_params[{fn.owner, method_name}]?.try(&.includes?(arg_idx))
+        if target.nil?
+          return true if published_params[{"Program", method_name}]?.try(&.includes?(arg_idx))
+          return true if published_params[{"", method_name}]?.try(&.includes?(arg_idx))
+        end
+        return false
+      end
+
+      recv_type = resolve_expr_type(target, var_types)
+      if recv_type && !recv_type.empty? && recv_type != "Unknown"
+        EscapeAnalyzer.unwrap_union_members(recv_type).each do |member|
+          next if member == "Nil"
+          base = EscapeAnalyzer.base_type_name(member).lstrip(':')
+          return true if published_params[{base, method_name}]?.try(&.includes?(arg_idx))
+          return true if published_params[{member, method_name}]?.try(&.includes?(arg_idx))
+          if resolved = resolve_atomic_target(base)
+            return true if published_params[{resolved, method_name}]?.try(&.includes?(arg_idx))
+          end
+        end
+        return false
+      end
+
+      if tname = target.name
+        return true if published_params[{tname, method_name}]?.try(&.includes?(arg_idx))
+        if resolved = resolve_atomic_target(tname)
+          return true if published_params[{resolved, method_name}]?.try(&.includes?(arg_idx))
+        end
+      end
+
+      false
+    end
+
+    private def fn_has_unsafe_atomic_cow_use?(
+      fn : CIR::Function,
+      target_type : String,
+      atomic_ivars : Hash(String, Set(String)),
+      snapshot_getters : Hash(String, Set(String)),
+      target_setters : Set(String),
+      published_ivars : Hash(String, Set(String)),
+      mutated_params : Hash(Tuple(String, String), Set(Int32)),
+      published_params : Hash(Tuple(String, String), Set(Int32)),
+    ) : Bool
+      var_types = collect_var_types(fn)
+      atomic_locals = collect_atomic_locals(fn, target_type, atomic_ivars, var_types)
+      published_locals = collect_published_snapshot_locals(
+        fn, target_type, atomic_ivars, atomic_locals, snapshot_getters, var_types
+      )
+      owner_published_ivars = published_ivars[fn.owner]? || Set(String).new
+      state = CowFlowState.new(published_vars: owner_published_ivars.dup)
+
+      scan_cow_stmts_unsafe?(
+        fn, fn.body, target_type, atomic_ivars, atomic_locals, snapshot_getters,
+        published_locals, target_setters, var_types, state, in_spawn: false,
+        owner_published_ivars: owner_published_ivars,
+        mutated_params: mutated_params,
+        published_params: published_params,
+      )
+    end
+
+    private def scan_cow_stmts_unsafe?(
+      fn : CIR::Function,
+      stmts : Array(CIR::Stmt),
+      target_type : String,
+      atomic_ivars : Hash(String, Set(String)),
+      atomic_locals : Set(String),
+      snapshot_getters : Hash(String, Set(String)),
+      published_locals : Set(String),
+      target_setters : Set(String),
+      var_types : Hash(String, String),
+      state : CowFlowState,
+      in_spawn : Bool,
+      owner_published_ivars : Set(String),
+      mutated_params : Hash(Tuple(String, String), Set(Int32)),
+      published_params : Hash(Tuple(String, String), Set(Int32)),
+    ) : Bool
+      stmts.each do |stmt|
+        case stmt.kind
+        when "spawn"
+          if cond = stmt.cond
+            return true if scan_cow_expr_unsafe?(
+                             fn, cond, target_type, atomic_ivars, atomic_locals, snapshot_getters,
+                             published_locals, target_setters, var_types, state, in_spawn,
+                             owner_published_ivars, mutated_params, published_params
+                           )
+          end
+          spawn_state = state.dup
+          if expr = stmt.expr
+            return true if scan_cow_expr_unsafe?(
+                             fn, expr, target_type, atomic_ivars, atomic_locals, snapshot_getters,
+                             published_locals, target_setters, var_types, spawn_state, in_spawn: true,
+                             owner_published_ivars: owner_published_ivars,
+                             mutated_params: mutated_params,
+                             published_params: published_params,
+                           )
+          end
+          return true if scan_cow_stmts_unsafe?(
+                           fn, stmt.body, target_type, atomic_ivars, atomic_locals, snapshot_getters,
+                           published_locals, target_setters, var_types, spawn_state, in_spawn: true,
+                           owner_published_ivars: owner_published_ivars,
+                           mutated_params: mutated_params,
+                           published_params: published_params,
+                         )
+          state.seen_spawn_or_send = true
+        when "channel_send"
+          if cond = stmt.cond
+            return true if scan_cow_expr_unsafe?(
+                             fn, cond, target_type, atomic_ivars, atomic_locals, snapshot_getters,
+                             published_locals, target_setters, var_types, state, in_spawn,
+                             owner_published_ivars, mutated_params, published_params
+                           )
+          end
+          if expr = stmt.expr
+            return true if scan_cow_expr_unsafe?(
+                             fn, expr, target_type, atomic_ivars, atomic_locals, snapshot_getters,
+                             published_locals, target_setters, var_types, state, in_spawn,
+                             owner_published_ivars, mutated_params, published_params
+                           )
+          end
+          state.seen_spawn_or_send = true
+        when "if"
+          if cond = stmt.cond
+            return true if scan_cow_expr_unsafe?(
+                             fn, cond, target_type, atomic_ivars, atomic_locals, snapshot_getters,
+                             published_locals, target_setters, var_types, state, in_spawn,
+                             owner_published_ivars, mutated_params, published_params
+                           )
+          end
+          then_state = state.dup
+          return true if scan_cow_stmts_unsafe?(
+                           fn, stmt.body, target_type, atomic_ivars, atomic_locals, snapshot_getters,
+                           published_locals, target_setters, var_types, then_state, in_spawn,
+                           owner_published_ivars, mutated_params, published_params
+                         )
+          else_state = state.dup
+          return true if scan_cow_stmts_unsafe?(
+                           fn, stmt.else_body, target_type, atomic_ivars, atomic_locals, snapshot_getters,
+                           published_locals, target_setters, var_types, else_state, in_spawn,
+                           owner_published_ivars, mutated_params, published_params
+                         )
+          state.merge_from(then_state)
+          state.merge_from(else_state)
+        when "try_ensure"
+          body_state = state.dup
+          return true if scan_cow_stmts_unsafe?(
+                           fn, stmt.body, target_type, atomic_ivars, atomic_locals, snapshot_getters,
+                           published_locals, target_setters, var_types, body_state, in_spawn,
+                           owner_published_ivars, mutated_params, published_params
+                         )
+          else_state = state.dup
+          return true if scan_cow_stmts_unsafe?(
+                           fn, stmt.else_body, target_type, atomic_ivars, atomic_locals, snapshot_getters,
+                           published_locals, target_setters, var_types, else_state, in_spawn,
+                           owner_published_ivars, mutated_params, published_params
+                         )
+          state.merge_from(body_state)
+          state.merge_from(else_state)
+          return true if scan_cow_stmts_unsafe?(
+                           fn, stmt.ensure_body, target_type, atomic_ivars, atomic_locals, snapshot_getters,
+                           published_locals, target_setters, var_types, state, in_spawn,
+                           owner_published_ivars, mutated_params, published_params
+                         )
+        when "while"
+          # Run two iterations to catch loop-carried publish/send before mutate.
+          2.times do
+            if cond = stmt.cond
+              return true if scan_cow_expr_unsafe?(
+                               fn, cond, target_type, atomic_ivars, atomic_locals, snapshot_getters,
+                               published_locals, target_setters, var_types, state, in_spawn,
+                               owner_published_ivars, mutated_params, published_params
+                             )
+            end
+            body_state = state.dup
+            return true if scan_cow_stmts_unsafe?(
+                             fn, stmt.body, target_type, atomic_ivars, atomic_locals, snapshot_getters,
+                             published_locals, target_setters, var_types, body_state, in_spawn,
+                             owner_published_ivars, mutated_params, published_params
+                           )
+            state.merge_from(body_state)
+          end
+        else
+          if cond = stmt.cond
+            return true if scan_cow_expr_unsafe?(
+                             fn, cond, target_type, atomic_ivars, atomic_locals, snapshot_getters,
+                             published_locals, target_setters, var_types, state, in_spawn,
+                             owner_published_ivars, mutated_params, published_params
+                           )
+          end
+          if expr = stmt.expr
+            return true if scan_cow_expr_unsafe?(
+                             fn, expr, target_type, atomic_ivars, atomic_locals, snapshot_getters,
+                             published_locals, target_setters, var_types, state, in_spawn,
+                             owner_published_ivars, mutated_params, published_params
+                           )
+          end
+          if (stmt.kind == "assign" || stmt.kind == "ivar_assign") &&
+             (target = stmt.target) && (expr = stmt.expr)
+            record_cow_assign_alias(
+              fn, target, expr, state, target_type, atomic_ivars, atomic_locals, var_types, owner_published_ivars
+            )
+          end
+          return true if scan_cow_stmts_unsafe?(
+                           fn, stmt.body, target_type, atomic_ivars, atomic_locals, snapshot_getters,
+                           published_locals, target_setters, var_types, state, in_spawn,
+                           owner_published_ivars, mutated_params, published_params
+                         )
+          return true if scan_cow_stmts_unsafe?(
+                           fn, stmt.else_body, target_type, atomic_ivars, atomic_locals, snapshot_getters,
+                           published_locals, target_setters, var_types, state, in_spawn,
+                           owner_published_ivars, mutated_params, published_params
+                         )
+          return true if scan_cow_stmts_unsafe?(
+                           fn, stmt.ensure_body, target_type, atomic_ivars, atomic_locals, snapshot_getters,
+                           published_locals, target_setters, var_types, state, in_spawn,
+                           owner_published_ivars, mutated_params, published_params
+                         )
+        end
+      end
+
+      false
+    end
+
+    private def scan_cow_expr_unsafe?(
+      fn : CIR::Function,
+      expr : CIR::Expr,
+      target_type : String,
+      atomic_ivars : Hash(String, Set(String)),
+      atomic_locals : Set(String),
+      snapshot_getters : Hash(String, Set(String)),
+      published_locals : Set(String),
+      target_setters : Set(String),
+      var_types : Hash(String, String),
+      state : CowFlowState,
+      in_spawn : Bool,
+      owner_published_ivars : Set(String),
+      mutated_params : Hash(Tuple(String, String), Set(Int32)),
+      published_params : Hash(Tuple(String, String), Set(Int32)),
+    ) : Bool
+      is_spawn = spawn_expr?(expr) || execution_context_expr?(expr)
+      is_send = channel_send_expr?(expr, var_types)
+
+      if target = expr.target
+        return true if scan_cow_expr_unsafe?(
+                         fn, target, target_type, atomic_ivars, atomic_locals, snapshot_getters,
+                         published_locals, target_setters, var_types, state, in_spawn,
+                         owner_published_ivars, mutated_params, published_params
+                       )
+      end
+
+      expr.args.each do |arg|
+        return true if scan_cow_expr_unsafe?(
+                         fn, arg, target_type, atomic_ivars, atomic_locals, snapshot_getters,
+                         published_locals, target_setters, var_types, state, in_spawn,
+                         owner_published_ivars, mutated_params, published_params
+                       )
+      end
+
+      if expr.kind == "call" && (name = expr.name)
+        if mutating_call_on_snapshot?(name)
+          if (recv = expr.target) &&
+             expr_is_published_snapshot?(
+               fn, recv, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+             )
+            return true
+          end
+        end
+
+        if setter_call_name?(name) &&
+           call_targets_type?(fn, expr, target_type, target_setters, var_types)
+          return true if in_spawn || state.seen_spawn_or_send
+          if recv = expr.target
+            if collect_var_or_ivar_keys(recv).any? { |k| state.published_vars.includes?(k) }
+              return true
+            end
+          end
+        end
+
+        expr.args.each_with_index do |arg, idx|
+          arg_keys = collect_var_or_ivar_keys(arg)
+          arg_is_published = expr_is_published_snapshot?(
+            fn, arg, target_type, atomic_ivars, atomic_locals, snapshot_getters, published_locals, var_types
+          ) || arg_keys.any? { |k| state.published_vars.includes?(k) }
+
+          if arg_is_published && callee_mutates_param?(fn, expr, name, idx, var_types, mutated_params)
+            return true
+          end
+          if callee_publishes_param?(fn, expr, name, idx, var_types, published_params)
+            arg_keys.each { |k| state.mark_published(k) }
+          end
+        end
+
+        if published_arg = atomic_publish_arg(fn, expr, target_type, atomic_ivars, atomic_locals, var_types)
+          collect_var_or_ivar_keys(published_arg).each do |arg_key|
+            state.mark_published(arg_key)
+          end
+        end
+      end
+
+      if block = expr.inlined_block
+        if is_spawn
+          block_state = state.dup
+          return true if scan_cow_stmts_unsafe?(
+                           fn, block, target_type, atomic_ivars, atomic_locals, snapshot_getters,
+                           published_locals, target_setters, var_types, block_state, in_spawn: true,
+                           owner_published_ivars: owner_published_ivars,
+                           mutated_params: mutated_params,
+                           published_params: published_params,
+                         )
+        else
+          return true if scan_cow_stmts_unsafe?(
+                           fn, block, target_type, atomic_ivars, atomic_locals, snapshot_getters,
+                           published_locals, target_setters, var_types, state, in_spawn,
+                           owner_published_ivars, mutated_params, published_params
+                         )
+        end
+      end
+
+      state.seen_spawn_or_send = true if is_spawn || is_send
+      false
+    end
+
+    private def atomic_publish_arg(
+      fn : CIR::Function,
+      expr : CIR::Expr,
+      target_type : String,
+      atomic_ivars : Hash(String, Set(String)),
+      atomic_locals : Set(String),
+      var_types : Hash(String, String),
+    ) : CIR::Expr?
+      return nil unless expr.kind == "call"
+      name = expr.name || return nil
+      target = expr.target
+
+      case name
+      when "set", "swap", "lazy_set"
+        return nil unless target
+        return expr.args.first? if atomic_holder_expr?(fn, target, target_type, atomic_ivars, atomic_locals, var_types)
+      when "compare_and_set"
+        return nil unless target
+        return expr.args[1]? if atomic_holder_expr?(fn, target, target_type, atomic_ivars, atomic_locals, var_types)
+      when "new"
+        if expr_type_matches_atomic?(expr.type_name, target_type)
+          return expr.args.first?
+        end
+        if target && (tname = target.name) && expr_type_matches_atomic?(tname, target_type)
+          return expr.args.first?
+        end
+      end
+
+      nil
+    end
+
+    private def call_targets_type?(
+      fn : CIR::Function,
+      expr : CIR::Expr,
+      target_type : String,
+      target_setters : Set(String),
+      var_types : Hash(String, String),
+    ) : Bool
+      name = expr.name || return false
+      if target = expr.target
+        tname = resolve_expr_type(target, var_types)
+        if tname.nil? || tname.empty? || tname == "Unknown"
+          if rname = target.name
+            return false if @types_by_name.has_key?(rname) && rname != target_type
+          end
+          return target_setters.includes?(name)
+        end
+        EscapeAnalyzer.unwrap_union_members(tname).any? do |member|
+          next false if member == "Nil"
+          resolved_matches_type?(member, target_type)
+        end
+      else
+        fn.owner == target_type
+      end
+    end
+
+    private def collect_var_or_ivar_keys(expr : CIR::Expr, acc : Set(String) = Set(String).new) : Set(String)
+      case expr.kind
+      when "var"
+        if name = expr.name
+          acc << name
+        end
+      when "ivar"
+        if name = expr.name
+          acc << EscapeAnalyzer.normalize_ivar(name)
+        end
+      when "prim"
+        case expr.op
+        when CIR::PrimOp::NotNilChecked,
+             CIR::PrimOp::UnionDowncastChecked,
+             CIR::PrimOp::UnionDowncastNilable
+          if inner = expr.target || expr.args.first?
+            collect_var_or_ivar_keys(inner, acc)
+          end
+        end
+      when "call"
+        if expr.name == "not_nil!" || expr.name == "as"
+          if target = expr.target
+            collect_var_or_ivar_keys(target, acc)
+          end
+        elsif expr.name.in?("set", "lazy_set")
+          if arg = expr.args.first?
+            collect_var_or_ivar_keys(arg, acc)
+          end
+        end
+      when "if"
+        expr.args.each do |branch|
+          collect_var_or_ivar_keys(branch, acc)
+        end
+      end
+      acc
+    end
+
+    private def record_cow_assign_alias(
+      fn : CIR::Function,
+      target : String,
+      expr : CIR::Expr,
+      state : CowFlowState,
+      target_type : String,
+      atomic_ivars : Hash(String, Set(String)),
+      atomic_locals : Set(String),
+      var_types : Hash(String, String),
+      owner_published_ivars : Set(String),
+    ) : Nil
+      return if target.starts_with?("@@") || target.starts_with?('$')
+      is_ivar = target.starts_with?('@')
+      lhs_key = is_ivar ? EscapeAnalyzer.normalize_ivar(target) : target
+
+      if expr.kind == "call" && expr.name == "new"
+        state.kill_var_on_fresh_alloc(lhs_key)
+        return
+      end
+
+      if expr.kind == "call" && expr.name.in?("set", "lazy_set") && (recv = expr.target) &&
+         atomic_holder_expr?(fn, recv, target_type, atomic_ivars, atomic_locals, var_types)
+        state.mark_published(lhs_key)
+      end
+
+      collect_var_or_ivar_keys(expr).each do |rhs_key|
+        state.add_alias(lhs_key, rhs_key)
+      end
     end
   end
 end

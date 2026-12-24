@@ -98,7 +98,9 @@ module CrystalVerifier::Analysis
       escape = analyzer.analyze
       @escape_result = escape
       imm = ImmutabilityAnalyzer.new(@mod).analyze
-      inherited = LockPropagation.new(@mod).compute
+      lp = LockPropagation.new(@mod)
+      inherited = lp.compute
+      yield_locks = lp.compute_yield_locks
       conf = ConfinementAnalyzer.new(@mod, @confined)
       effective_shared_roots = Set(String).new
       if @use_default_shared_roots
@@ -117,8 +119,8 @@ module CrystalVerifier::Analysis
       end
 
       emit_channel_alias_diagnostics(escape)
-      audit_multiword_tearing(escape, imm, inherited, conf, mhp)
-      audit_function_races(escape, imm, inherited, conf, mhp)
+      audit_multiword_tearing(escape, imm, inherited, yield_locks, conf, mhp)
+      audit_function_races(escape, imm, inherited, yield_locks, conf, mhp)
 
       @diagnostics.sort_by { |d| {d.span.file, d.span.line, d.span.column, d.code, d.message} }
     end
@@ -328,6 +330,7 @@ module CrystalVerifier::Analysis
       escape : EscapeResult,
       imm : ImmutabilityAnalyzer::Result,
       inherited : Hash(String, Set(String)),
+      yield_locks : Hash(Tuple(String, String), YieldLockSummary),
       conf : ConfinementAnalyzer,
       mhp : MhpAnalyzer::Result,
     ) : Nil
@@ -346,7 +349,7 @@ module CrystalVerifier::Analysis
           next unless multi_word_risk?(field.type_name, size)
 
           # Check if all accesses are properly synchronized by a lock.
-          if ivar_fully_synchronized?(td.name, field, inherited)
+          if ivar_fully_synchronized?(td.name, field, inherited, yield_locks)
             next
           end
 
@@ -384,6 +387,7 @@ module CrystalVerifier::Analysis
       owner : String,
       field : CIR::Field,
       inherited : Hash(String, Set(String)),
+      yield_locks : Hash(Tuple(String, String), YieldLockSummary),
     ) : Bool
       norm = EscapeAnalyzer.normalize_ivar(field.name)
       total_accesses = 0
@@ -392,9 +396,10 @@ module CrystalVerifier::Analysis
       @mod.functions.each do |fn|
         next unless fn.owner == owner
         next if fn.name == "initialize"
+        var_types, local_vars = collect_fn_var_types_and_locals(fn)
         counts = {0, 0}
         init_locks = inherited[fn.id]?.try(&.to_a) || [] of String
-        t, u = count_ivar_accesses(fn.body, norm, field.guarded_by, init_locks, counts)
+        t, u = count_ivar_accesses(fn, fn.body, var_types, local_vars, yield_locks, norm, field.guarded_by, init_locks, counts)
         total_accesses += t
         unsync_accesses += u
       end
@@ -410,7 +415,11 @@ module CrystalVerifier::Analysis
     end
 
     private def count_ivar_accesses(
+      fn : CIR::Function,
       stmts : Array(CIR::Stmt),
+      var_types : Hash(String, String),
+      local_vars : Set(String),
+      yield_locks : Hash(Tuple(String, String), YieldLockSummary),
       target_ivar : String,
       required_lock : String?,
       active_locks : Array(String),
@@ -420,11 +429,11 @@ module CrystalVerifier::Analysis
       stmts.each do |stmt|
         if stmt.kind == "sync"
           lock = stmt.lock_name || "@lock"
-          total, unsync = count_ivar_accesses(stmt.body, target_ivar, required_lock, active_locks + [lock], {total, unsync})
+          total, unsync = count_ivar_accesses(fn, stmt.body, var_types, local_vars, yield_locks, target_ivar, required_lock, active_locks + [lock], {total, unsync})
           next
         end
         if stmt.kind == "spawn"
-          total, unsync = count_ivar_accesses(stmt.body, target_ivar, required_lock, [] of String, {total, unsync})
+          total, unsync = count_ivar_accesses(fn, stmt.body, var_types, local_vars, yield_locks, target_ivar, required_lock, [] of String, {total, unsync})
           next
         end
 
@@ -436,20 +445,24 @@ module CrystalVerifier::Analysis
           end
         end
         if cond = stmt.cond
-          total, unsync = count_ivar_accesses_expr(cond, target_ivar, required_lock, active_locks, {total, unsync})
+          total, unsync = count_ivar_accesses_expr(fn, cond, var_types, local_vars, yield_locks, target_ivar, required_lock, active_locks, {total, unsync})
         end
         if expr = stmt.expr
-          total, unsync = count_ivar_accesses_expr(expr, target_ivar, required_lock, active_locks, {total, unsync})
+          total, unsync = count_ivar_accesses_expr(fn, expr, var_types, local_vars, yield_locks, target_ivar, required_lock, active_locks, {total, unsync})
         end
-        total, unsync = count_ivar_accesses(stmt.body, target_ivar, required_lock, active_locks, {total, unsync})
-        total, unsync = count_ivar_accesses(stmt.else_body, target_ivar, required_lock, active_locks, {total, unsync})
-        total, unsync = count_ivar_accesses(stmt.ensure_body, target_ivar, required_lock, active_locks, {total, unsync})
+        total, unsync = count_ivar_accesses(fn, stmt.body, var_types, local_vars, yield_locks, target_ivar, required_lock, active_locks, {total, unsync})
+        total, unsync = count_ivar_accesses(fn, stmt.else_body, var_types, local_vars, yield_locks, target_ivar, required_lock, active_locks, {total, unsync})
+        total, unsync = count_ivar_accesses(fn, stmt.ensure_body, var_types, local_vars, yield_locks, target_ivar, required_lock, active_locks, {total, unsync})
       end
       {total, unsync}
     end
 
     private def count_ivar_accesses_expr(
+      fn : CIR::Function,
       expr : CIR::Expr,
+      var_types : Hash(String, String),
+      local_vars : Set(String),
+      yield_locks : Hash(Tuple(String, String), YieldLockSummary),
       target_ivar : String,
       required_lock : String?,
       active_locks : Array(String),
@@ -464,15 +477,21 @@ module CrystalVerifier::Analysis
         end
       end
       if target = expr.target
-        total, unsync = count_ivar_accesses_expr(target, target_ivar, required_lock, active_locks, {total, unsync})
+        total, unsync = count_ivar_accesses_expr(fn, target, var_types, local_vars, yield_locks, target_ivar, required_lock, active_locks, {total, unsync})
       end
       is_spawn = expr.kind == "call" && expr.name == "spawn"
       arg_locks = is_spawn ? [] of String : active_locks
       expr.args.each do |arg|
-        total, unsync = count_ivar_accesses_expr(arg, target_ivar, required_lock, arg_locks, {total, unsync})
+        total, unsync = count_ivar_accesses_expr(fn, arg, var_types, local_vars, yield_locks, target_ivar, required_lock, arg_locks, {total, unsync})
       end
       if block = expr.inlined_block
-        total, unsync = count_ivar_accesses(block, target_ivar, required_lock, arg_locks, {total, unsync})
+        block_locks = if is_spawn
+                        [] of String
+                      else
+                        extra = LockPropagation.resolve_block_locks(yield_locks, fn, expr, var_types, local_vars)
+                        extra.empty? ? active_locks : active_locks + extra
+                      end
+        total, unsync = count_ivar_accesses(fn, block, var_types, local_vars, yield_locks, target_ivar, required_lock, block_locks, {total, unsync})
       end
       {total, unsync}
     end
@@ -482,6 +501,7 @@ module CrystalVerifier::Analysis
       escape : EscapeResult,
       imm : ImmutabilityAnalyzer::Result,
       inherited : Hash(String, Set(String)),
+      yield_locks : Hash(Tuple(String, String), YieldLockSummary),
       conf : ConfinementAnalyzer,
       mhp : MhpAnalyzer::Result,
     ) : Nil
@@ -489,9 +509,9 @@ module CrystalVerifier::Analysis
 
       @mod.functions.each do |fn|
         next if fn.name == "initialize"
-        var_types = collect_fn_var_types(fn)
+        var_types, local_vars = collect_fn_var_types_and_locals(fn)
         init_locks = inherited[fn.id]?.try(&.to_a) || [] of String
-        walk_race_stmts(fn, fn.body, var_types, escape, imm, conf, mhp, init_locks, in_spawn: false, ssl_accesses: ssl_accesses)
+        walk_race_stmts(fn, fn.body, var_types, local_vars, yield_locks, escape, imm, conf, mhp, init_locks, in_spawn: false, ssl_accesses: ssl_accesses)
       end
 
       emit_ssl_duplex_diagnostics(ssl_accesses)
@@ -501,6 +521,8 @@ module CrystalVerifier::Analysis
       fn : CIR::Function,
       stmts : Array(CIR::Stmt),
       var_types : Hash(String, String),
+      local_vars : Set(String),
+      yield_locks : Hash(Tuple(String, String), YieldLockSummary),
       escape : EscapeResult,
       imm : ImmutabilityAnalyzer::Result,
       conf : ConfinementAnalyzer,
@@ -513,22 +535,22 @@ module CrystalVerifier::Analysis
         case stmt.kind
         when "sync"
           lock = stmt.lock_name || "@lock"
-          walk_race_stmts(fn, stmt.body, var_types, escape, imm, conf, mhp, active_locks + [lock], in_spawn: in_spawn, ssl_accesses: ssl_accesses)
+          walk_race_stmts(fn, stmt.body, var_types, local_vars, yield_locks, escape, imm, conf, mhp, active_locks + [lock], in_spawn: in_spawn, ssl_accesses: ssl_accesses)
           next
         when "spawn"
-          walk_race_stmts(fn, stmt.body, var_types, escape, imm, conf, mhp, [] of String, in_spawn: true, ssl_accesses: ssl_accesses)
+          walk_race_stmts(fn, stmt.body, var_types, local_vars, yield_locks, escape, imm, conf, mhp, [] of String, in_spawn: true, ssl_accesses: ssl_accesses)
           next
         end
 
         if cond = stmt.cond
-          walk_race_expr(fn, cond, var_types, escape, imm, conf, mhp, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
+          walk_race_expr(fn, cond, var_types, local_vars, yield_locks, escape, imm, conf, mhp, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
         end
         if expr = stmt.expr
-          walk_race_expr(fn, expr, var_types, escape, imm, conf, mhp, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
+          walk_race_expr(fn, expr, var_types, local_vars, yield_locks, escape, imm, conf, mhp, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
         end
-        walk_race_stmts(fn, stmt.body, var_types, escape, imm, conf, mhp, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
-        walk_race_stmts(fn, stmt.else_body, var_types, escape, imm, conf, mhp, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
-        walk_race_stmts(fn, stmt.ensure_body, var_types, escape, imm, conf, mhp, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
+        walk_race_stmts(fn, stmt.body, var_types, local_vars, yield_locks, escape, imm, conf, mhp, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
+        walk_race_stmts(fn, stmt.else_body, var_types, local_vars, yield_locks, escape, imm, conf, mhp, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
+        walk_race_stmts(fn, stmt.ensure_body, var_types, local_vars, yield_locks, escape, imm, conf, mhp, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
       end
     end
 
@@ -536,6 +558,8 @@ module CrystalVerifier::Analysis
       fn : CIR::Function,
       expr : CIR::Expr,
       var_types : Hash(String, String),
+      local_vars : Set(String),
+      yield_locks : Hash(Tuple(String, String), YieldLockSummary),
       escape : EscapeResult,
       imm : ImmutabilityAnalyzer::Result,
       conf : ConfinementAnalyzer,
@@ -551,17 +575,22 @@ module CrystalVerifier::Analysis
         if expr.kind == "call" || expr.kind == "prim"
           check_receiver_race(fn, target, method_name, expr.span, var_types, escape, imm, conf, mhp, active_locks, in_spawn, ssl_accesses)
         end
-        walk_race_expr(fn, target, var_types, escape, imm, conf, mhp, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
+        walk_race_expr(fn, target, var_types, local_vars, yield_locks, escape, imm, conf, mhp, active_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
       end
 
       expr.args.each do |arg|
         arg_locks = is_spawn ? [] of String : active_locks
-        walk_race_expr(fn, arg, var_types, escape, imm, conf, mhp, arg_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
+        walk_race_expr(fn, arg, var_types, local_vars, yield_locks, escape, imm, conf, mhp, arg_locks, in_spawn: in_spawn, ssl_accesses: ssl_accesses)
       end
 
       if block = expr.inlined_block
-        block_locks = is_spawn ? [] of String : active_locks
-        walk_race_stmts(fn, block, var_types, escape, imm, conf, mhp, block_locks, in_spawn: in_spawn || is_spawn, ssl_accesses: ssl_accesses)
+        block_locks = if is_spawn
+                        [] of String
+                      else
+                        extra = LockPropagation.resolve_block_locks(yield_locks, fn, expr, var_types, local_vars)
+                        extra.empty? ? active_locks : active_locks + extra
+                      end
+        walk_race_stmts(fn, block, var_types, local_vars, yield_locks, escape, imm, conf, mhp, block_locks, in_spawn: in_spawn || is_spawn, ssl_accesses: ssl_accesses)
       end
     end
 
@@ -727,9 +756,11 @@ module CrystalVerifier::Analysis
       end
     end
 
-    private def collect_fn_var_types(fn : CIR::Function) : Hash(String, String)
+    private def collect_fn_var_types_and_locals(fn : CIR::Function) : Tuple(Hash(String, String), Set(String))
       types = {} of String => String
+      locals = Set(String).new
       fn.params.each do |p|
+        locals << p.name unless p.name.starts_with?('@')
         types[p.name] = p.type_name unless p.type_name.empty? || p.type_name == "Unknown"
       end
       if td = @types_by_name[fn.owner]?
@@ -737,38 +768,43 @@ module CrystalVerifier::Analysis
           types[EscapeAnalyzer.normalize_ivar(f.name)] = f.type_name unless f.type_name.empty? || f.type_name == "Unknown"
         end
       end
-      scan_fn_var_types(fn.body, types)
-      types
+      scan_fn_var_types_and_locals(fn.body, types, locals)
+      {types, locals}
     end
 
-    private def scan_fn_var_types(stmts : Array(CIR::Stmt), types : Hash(String, String)) : Nil
+    private def scan_fn_var_types_and_locals(stmts : Array(CIR::Stmt), types : Hash(String, String), locals : Set(String)) : Nil
       stmts.each do |stmt|
-        if (target = stmt.target) && (expr = stmt.expr)
-          if !expr.type_name.empty? && expr.type_name != "Unknown"
-            types[target] ||= expr.type_name
+        if target = stmt.target
+          if stmt.kind == "assign" && !target.starts_with?('@') && !target.starts_with?('$')
+            locals << target
+          end
+          if expr = stmt.expr
+            if !expr.type_name.empty? && expr.type_name != "Unknown"
+              types[target] ||= expr.type_name
+            end
           end
         end
         if cond = stmt.cond
-          scan_fn_expr_var_types(cond, types)
+          scan_fn_expr_var_types_and_locals(cond, types, locals)
         end
         if expr = stmt.expr
-          scan_fn_expr_var_types(expr, types)
+          scan_fn_expr_var_types_and_locals(expr, types, locals)
         end
-        scan_fn_var_types(stmt.body, types)
-        scan_fn_var_types(stmt.else_body, types)
-        scan_fn_var_types(stmt.ensure_body, types)
+        scan_fn_var_types_and_locals(stmt.body, types, locals)
+        scan_fn_var_types_and_locals(stmt.else_body, types, locals)
+        scan_fn_var_types_and_locals(stmt.ensure_body, types, locals)
       end
     end
 
-    private def scan_fn_expr_var_types(expr : CIR::Expr, types : Hash(String, String)) : Nil
+    private def scan_fn_expr_var_types_and_locals(expr : CIR::Expr, types : Hash(String, String), locals : Set(String)) : Nil
       if target = expr.target
-        scan_fn_expr_var_types(target, types)
+        scan_fn_expr_var_types_and_locals(target, types, locals)
       end
       expr.args.each do |arg|
-        scan_fn_expr_var_types(arg, types)
+        scan_fn_expr_var_types_and_locals(arg, types, locals)
       end
       if block = expr.inlined_block
-        scan_fn_var_types(block, types)
+        scan_fn_var_types_and_locals(block, types, locals)
       end
     end
 

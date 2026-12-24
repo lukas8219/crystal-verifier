@@ -125,15 +125,18 @@ module CrystalVerifier::Analysis
     def check_guarded_fields : Array(CIR::Diagnostic)
       diagnostics = [] of CIR::Diagnostic
       seen = Set(Tuple(String, Int32, Int32, String)).new
-      inherited = LockPropagation.new(@mod).compute
+      lp = LockPropagation.new(@mod)
+      inherited = lp.compute
+      yield_locks = lp.compute_yield_locks
 
       @mod.functions.each do |fn|
         next if fn.name == "initialize"
         guarded_map = guarded_fields_for(fn.owner)
         next if guarded_map.empty?
 
+        var_types, local_vars = collect_fn_var_types_and_locals(fn)
         init_locks = inherited[fn.id]?.try(&.to_a) || [] of String
-        scan_guarded_stmts(fn, fn.body, guarded_map, init_locks, diagnostics, seen)
+        scan_guarded_stmts(fn, fn.body, guarded_map, init_locks, yield_locks, var_types, local_vars, diagnostics, seen)
       end
 
       diagnostics.sort_by! { |d| {d.span.file, d.span.line, d.span.column, d.code, d.message} }
@@ -145,16 +148,19 @@ module CrystalVerifier::Analysis
       stmts : Array(CIR::Stmt),
       guarded_map : Hash(String, String),
       held_self_locks : Array(String),
+      yield_locks : Hash(Tuple(String, String), YieldLockSummary),
+      var_types : Hash(String, String),
+      local_vars : Set(String),
       diagnostics : Array(CIR::Diagnostic),
       seen : Set(Tuple(String, Int32, Int32, String)),
     ) : Nil
       stmts.each do |stmt|
         if stmt.kind == "sync"
           if cond = stmt.cond
-            scan_guarded_expr(fn, cond, guarded_map, held_self_locks, diagnostics, seen)
+            scan_guarded_expr(fn, cond, guarded_map, held_self_locks, yield_locks, var_types, local_vars, diagnostics, seen)
           end
           if expr = stmt.expr
-            scan_guarded_expr(fn, expr, guarded_map, held_self_locks, diagnostics, seen)
+            scan_guarded_expr(fn, expr, guarded_map, held_self_locks, yield_locks, var_types, local_vars, diagnostics, seen)
           end
 
           raw_lock = stmt.lock_name || "@lock"
@@ -163,29 +169,29 @@ module CrystalVerifier::Analysis
                        else
                          held_self_locks
                        end
-          scan_guarded_stmts(fn, stmt.body, guarded_map, next_locks, diagnostics, seen)
+          scan_guarded_stmts(fn, stmt.body, guarded_map, next_locks, yield_locks, var_types, local_vars, diagnostics, seen)
           next
         end
 
         if stmt.kind == "spawn"
           if cond = stmt.cond
-            scan_guarded_expr(fn, cond, guarded_map, held_self_locks, diagnostics, seen)
+            scan_guarded_expr(fn, cond, guarded_map, held_self_locks, yield_locks, var_types, local_vars, diagnostics, seen)
           end
           empty_locks = [] of String
           if expr = stmt.expr
-            scan_guarded_expr(fn, expr, guarded_map, empty_locks, diagnostics, seen)
+            scan_guarded_expr(fn, expr, guarded_map, empty_locks, yield_locks, var_types, local_vars, diagnostics, seen)
           end
-          scan_guarded_stmts(fn, stmt.body, guarded_map, empty_locks, diagnostics, seen)
-          scan_guarded_stmts(fn, stmt.else_body, guarded_map, held_self_locks, diagnostics, seen)
-          scan_guarded_stmts(fn, stmt.ensure_body, guarded_map, held_self_locks, diagnostics, seen)
+          scan_guarded_stmts(fn, stmt.body, guarded_map, empty_locks, yield_locks, var_types, local_vars, diagnostics, seen)
+          scan_guarded_stmts(fn, stmt.else_body, guarded_map, held_self_locks, yield_locks, var_types, local_vars, diagnostics, seen)
+          scan_guarded_stmts(fn, stmt.ensure_body, guarded_map, held_self_locks, yield_locks, var_types, local_vars, diagnostics, seen)
           next
         end
 
         if cond = stmt.cond
-          scan_guarded_expr(fn, cond, guarded_map, held_self_locks, diagnostics, seen)
+          scan_guarded_expr(fn, cond, guarded_map, held_self_locks, yield_locks, var_types, local_vars, diagnostics, seen)
         end
         if expr = stmt.expr
-          scan_guarded_expr(fn, expr, guarded_map, held_self_locks, diagnostics, seen)
+          scan_guarded_expr(fn, expr, guarded_map, held_self_locks, yield_locks, var_types, local_vars, diagnostics, seen)
         end
 
         if stmt.kind == "ivar_assign" || (stmt.kind == "assign" && stmt.target.try(&.starts_with?('@')))
@@ -203,9 +209,9 @@ module CrystalVerifier::Analysis
           end
         end
 
-        scan_guarded_stmts(fn, stmt.body, guarded_map, held_self_locks, diagnostics, seen)
-        scan_guarded_stmts(fn, stmt.else_body, guarded_map, held_self_locks, diagnostics, seen)
-        scan_guarded_stmts(fn, stmt.ensure_body, guarded_map, held_self_locks, diagnostics, seen)
+        scan_guarded_stmts(fn, stmt.body, guarded_map, held_self_locks, yield_locks, var_types, local_vars, diagnostics, seen)
+        scan_guarded_stmts(fn, stmt.else_body, guarded_map, held_self_locks, yield_locks, var_types, local_vars, diagnostics, seen)
+        scan_guarded_stmts(fn, stmt.ensure_body, guarded_map, held_self_locks, yield_locks, var_types, local_vars, diagnostics, seen)
       end
     end
 
@@ -214,6 +220,9 @@ module CrystalVerifier::Analysis
       expr : CIR::Expr,
       guarded_map : Hash(String, String),
       held_self_locks : Array(String),
+      yield_locks : Hash(Tuple(String, String), YieldLockSummary),
+      var_types : Hash(String, String),
+      local_vars : Set(String),
       diagnostics : Array(CIR::Diagnostic),
       seen : Set(Tuple(String, Int32, Int32, String)),
     ) : Nil
@@ -233,15 +242,21 @@ module CrystalVerifier::Analysis
       end
 
       if target = expr.target
-        scan_guarded_expr(fn, target, guarded_map, held_self_locks, diagnostics, seen)
+        scan_guarded_expr(fn, target, guarded_map, held_self_locks, yield_locks, var_types, local_vars, diagnostics, seen)
       end
       is_spawn = expr.kind == "call" && expr.name == "spawn"
       arg_locks = is_spawn ? [] of String : held_self_locks
       expr.args.each do |arg|
-        scan_guarded_expr(fn, arg, guarded_map, arg_locks, diagnostics, seen)
+        scan_guarded_expr(fn, arg, guarded_map, arg_locks, yield_locks, var_types, local_vars, diagnostics, seen)
       end
       if block = expr.inlined_block
-        scan_guarded_stmts(fn, block, guarded_map, arg_locks, diagnostics, seen)
+        block_locks = if is_spawn
+                        [] of String
+                      else
+                        extra = LockPropagation.resolve_block_locks(yield_locks, fn, expr, var_types, local_vars)
+                        extra.empty? ? held_self_locks : held_self_locks + extra
+                      end
+        scan_guarded_stmts(fn, block, guarded_map, block_locks, yield_locks, var_types, local_vars, diagnostics, seen)
       end
     end
 
@@ -1282,9 +1297,11 @@ module CrystalVerifier::Analysis
       ""
     end
 
-    private def collect_fn_var_types(fn : CIR::Function) : Hash(String, String)
+    private def collect_fn_var_types_and_locals(fn : CIR::Function) : Tuple(Hash(String, String), Set(String))
       types = {} of String => String
+      locals = Set(String).new
       fn.params.each do |p|
+        locals << p.name unless p.name.starts_with?('@')
         if !p.type_name.empty? && p.type_name != "Unknown"
           types[p.name] = p.type_name
         end
@@ -1296,39 +1313,48 @@ module CrystalVerifier::Analysis
           end
         end
       end
-      scan_var_types(fn.body, types)
-      types
+      scan_var_types_and_locals(fn.body, types, locals)
+      {types, locals}
     end
 
-    private def scan_var_types(stmts : Array(CIR::Stmt), types : Hash(String, String)) : Nil
+    private def scan_var_types_and_locals(stmts : Array(CIR::Stmt), types : Hash(String, String), locals : Set(String)) : Nil
       stmts.each do |stmt|
-        if (target = stmt.target) && (expr = stmt.expr)
-          if !expr.type_name.empty? && expr.type_name != "Unknown"
-            types[target] ||= expr.type_name
+        if target = stmt.target
+          if stmt.kind == "assign" && !target.starts_with?('@') && !target.starts_with?('$')
+            locals << target
+          end
+          if expr = stmt.expr
+            if !expr.type_name.empty? && expr.type_name != "Unknown"
+              types[target] ||= expr.type_name
+            end
           end
         end
         if cond = stmt.cond
-          scan_expr_var_types(cond, types)
+          scan_expr_var_types_and_locals(cond, types, locals)
         end
         if expr = stmt.expr
-          scan_expr_var_types(expr, types)
+          scan_expr_var_types_and_locals(expr, types, locals)
         end
-        scan_var_types(stmt.body, types)
-        scan_var_types(stmt.else_body, types)
-        scan_var_types(stmt.ensure_body, types)
+        scan_var_types_and_locals(stmt.body, types, locals)
+        scan_var_types_and_locals(stmt.else_body, types, locals)
+        scan_var_types_and_locals(stmt.ensure_body, types, locals)
       end
     end
 
-    private def scan_expr_var_types(expr : CIR::Expr, types : Hash(String, String)) : Nil
+    private def scan_expr_var_types_and_locals(expr : CIR::Expr, types : Hash(String, String), locals : Set(String)) : Nil
       if target = expr.target
-        scan_expr_var_types(target, types)
+        scan_expr_var_types_and_locals(target, types, locals)
       end
       expr.args.each do |arg|
-        scan_expr_var_types(arg, types)
+        scan_expr_var_types_and_locals(arg, types, locals)
       end
       if block = expr.inlined_block
-        scan_var_types(block, types)
+        scan_var_types_and_locals(block, types, locals)
       end
+    end
+
+    private def collect_fn_var_types(fn : CIR::Function) : Hash(String, String)
+      collect_fn_var_types_and_locals(fn)[0]
     end
   end
 end

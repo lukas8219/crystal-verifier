@@ -451,6 +451,23 @@ module CrystalVerifier::Frontend
       when Crystal::Next
         val = node.exp.try { |e| lower_expr(e, effects, calls, guarded_locks) }
         stmts << CIR::Stmt.new(kind: "next", expr: val, span: span_from_node(node))
+      when Crystal::Yield
+        effects << CIR::Effect::CanYield
+        lowered_exps = node.exps.map { |e| lower_expr(e, effects, calls, guarded_locks) }
+        scope_expr = node.scope.try { |s| lower_expr(s, effects, calls, guarded_locks) }
+        span = span_from_node(node)
+        stmts << CIR::Stmt.new(
+          kind: "yield",
+          expr: CIR::Expr.new(
+            kind: "yield",
+            type_name: "Unknown",
+            name: "yield",
+            target: scope_expr,
+            args: lowered_exps,
+            span: span,
+          ),
+          span: span,
+        )
       when Crystal::ExceptionHandler
         body = lower_node_to_stmts(node.body, effects, calls, guarded_locks)
         else_body = [] of CIR::Stmt
@@ -662,6 +679,18 @@ module CrystalVerifier::Frontend
             span: span,
           )
         end
+      when Crystal::Yield
+        effects << CIR::Effect::CanYield
+        lowered_exps = node.exps.map { |e| lower_expr(e, effects, calls, guarded_locks) }
+        scope_expr = node.scope.try { |s| lower_expr(s, effects, calls, guarded_locks) }
+        CIR::Expr.new(
+          kind: "yield",
+          type_name: tname,
+          name: "yield",
+          target: scope_expr,
+          args: lowered_exps,
+          span: span,
+        )
       when Crystal::Call
         if node.name == "synchronize" && (blk = node.block)
           lock_name = node.obj.try(&.to_s) || "@lock"

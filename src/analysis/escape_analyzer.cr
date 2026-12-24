@@ -572,6 +572,16 @@ module CrystalVerifier::Analysis
       false
     end
 
+    private class BreakState
+      property hit : Bool = false
+      getter moved : Hash(String, MoveRecord) = {} of String => MoveRecord
+
+      def record(src : Hash(String, MoveRecord)) : Nil
+        @hit = true
+        src.each { |k, v| @moved[k] ||= v }
+      end
+    end
+
     # Linear move / @[Immutable] check across Channel#send and spawn.
     private def check_linear_moves : Nil
       @mod.functions.each do |fn|
@@ -589,39 +599,132 @@ module CrystalVerifier::Analysis
       moved : Hash(String, MoveRecord),
       active_locks : Array(String),
       reported : Set(Tuple(String, String, Int32, Int32)),
-    ) : Nil
+      exiting_moved : Hash(String, MoveRecord)? = nil,
+      break_state : BreakState? = nil,
+    ) : Bool
       stmts.each do |stmt|
         case stmt.kind
+        when "return", "raise"
+          if expr = stmt.expr
+            walk_moves_expr(fn, expr, var_types, moved, active_locks, reported, exiting_moved, break_state)
+          end
+          if em = exiting_moved
+            moved.each { |k, v| em[k] ||= v }
+          end
+          return true
+        when "break"
+          if expr = stmt.expr
+            walk_moves_expr(fn, expr, var_types, moved, active_locks, reported, exiting_moved, break_state)
+          end
+          if em = exiting_moved
+            moved.each { |k, v| em[k] ||= v }
+          end
+          if bs = break_state
+            bs.record(moved)
+          end
+          return true
         when "sync"
           lock = stmt.lock_name || "@lock"
           next_locks = active_locks + [lock]
-          walk_moves_stmts(fn, stmt.body, var_types, moved, next_locks, reported)
+          return true if walk_moves_stmts(fn, stmt.body, var_types, moved, next_locks, reported, exiting_moved, break_state)
           next
         when "if"
           if cond = stmt.cond
-            walk_moves_expr(fn, cond, var_types, moved, active_locks, reported)
+            return true if walk_moves_expr(fn, cond, var_types, moved, active_locks, reported, exiting_moved, break_state)
           end
           then_moved = moved.dup
           else_moved = moved.dup
-          walk_moves_stmts(fn, stmt.body, var_types, then_moved, active_locks, reported)
-          walk_moves_stmts(fn, stmt.else_body, var_types, else_moved, active_locks, reported)
-          then_moved.each { |k, v| moved[k] ||= v }
-          else_moved.each { |k, v| moved[k] ||= v }
+          then_exits = walk_moves_stmts(fn, stmt.body, var_types, then_moved, active_locks, reported, exiting_moved, break_state)
+          else_exits = walk_moves_stmts(fn, stmt.else_body, var_types, else_moved, active_locks, reported, exiting_moved, break_state)
+          if then_exits && else_exits
+            if em = exiting_moved
+              then_moved.each { |k, v| em[k] ||= v }
+              else_moved.each { |k, v| em[k] ||= v }
+            end
+            return true
+          elsif then_exits
+            if em = exiting_moved
+              then_moved.each { |k, v| em[k] ||= v }
+            end
+            moved.clear
+            else_moved.each { |k, v| moved[k] = v }
+          elsif else_exits
+            if em = exiting_moved
+              else_moved.each { |k, v| em[k] ||= v }
+            end
+            moved.clear
+            then_moved.each { |k, v| moved[k] = v }
+          else
+            then_moved.each { |k, v| moved[k] ||= v }
+            else_moved.each { |k, v| moved[k] ||= v }
+          end
           next
         when "while"
           if cond = stmt.cond
-            walk_moves_expr(fn, cond, var_types, moved, active_locks, reported)
+            return true if walk_moves_expr(fn, cond, var_types, moved, active_locks, reported, exiting_moved, break_state)
           end
           loop_moved = moved.dup
-          walk_moves_stmts(fn, stmt.body, var_types, loop_moved, active_locks, reported)
+          loop_breaks = BreakState.new
+          body_exits = walk_moves_stmts(fn, stmt.body, var_types, loop_moved, active_locks, reported, exiting_moved, loop_breaks)
           # Second pass over loop body catches reuse on subsequent iteration after move
-          walk_moves_stmts(fn, stmt.body, var_types, loop_moved, active_locks, reported)
-          loop_moved.each { |k, v| moved[k] ||= v }
+          unless body_exits
+            walk_moves_stmts(fn, stmt.body, var_types, loop_moved, active_locks, reported, exiting_moved, loop_breaks)
+            loop_moved.each { |k, v| moved[k] ||= v }
+          end
+          if loop_breaks.hit
+            loop_breaks.moved.each { |k, v| moved[k] ||= v }
+          end
           next
         when "try_ensure"
-          walk_moves_stmts(fn, stmt.body, var_types, moved, active_locks, reported)
-          walk_moves_stmts(fn, stmt.else_body, var_types, moved, active_locks, reported)
-          walk_moves_stmts(fn, stmt.ensure_body, var_types, moved, active_locks, reported)
+          body_exiting = {} of String => MoveRecord
+          body_moved = moved.dup
+          body_exits = walk_moves_stmts(fn, stmt.body, var_types, body_moved, active_locks, reported, body_exiting, break_state)
+
+          rescue_exiting = {} of String => MoveRecord
+          rescue_moved = moved.dup
+          rescue_exits = false
+          unless stmt.else_body.empty?
+            rescue_exits = walk_moves_stmts(fn, stmt.else_body, var_types, rescue_moved, active_locks, reported, rescue_exiting, break_state)
+          end
+
+          # ensure always runs, even if body or rescue returned/raised/broke.
+          ensure_moved = moved.dup
+          body_moved.each { |k, v| ensure_moved[k] ||= v }
+          body_exiting.each { |k, v| ensure_moved[k] ||= v }
+          rescue_moved.each { |k, v| ensure_moved[k] ||= v }
+          rescue_exiting.each { |k, v| ensure_moved[k] ||= v }
+          ensure_before = ensure_moved.dup
+          ensure_exits = walk_moves_stmts(fn, stmt.ensure_body, var_types, ensure_moved, active_locks, reported, exiting_moved, break_state)
+
+          if em = exiting_moved
+            body_exiting.each { |k, v| em[k] ||= v }
+            rescue_exiting.each { |k, v| em[k] ||= v }
+            ensure_moved.each do |k, v|
+              em[k] ||= v unless ensure_before.has_key?(k)
+            end
+          end
+
+          return true if ensure_exits
+          return true if body_exits && (stmt.else_body.empty? || rescue_exits)
+
+          next_moved = {} of String => MoveRecord
+          if !body_exits && (stmt.else_body.empty? || rescue_exits)
+            body_moved.each { |k, v| next_moved[k] ||= v }
+          elsif body_exits && !stmt.else_body.empty? && !rescue_exits
+            rescue_moved.each { |k, v| next_moved[k] ||= v }
+          else
+            body_moved.each { |k, v| next_moved[k] ||= v }
+            rescue_moved.each { |k, v| next_moved[k] ||= v }
+          end
+          ensure_moved.each do |k, v|
+            next_moved[k] ||= v unless ensure_before.has_key?(k)
+          end
+          ensure_before.each_key do |k|
+            next_moved.delete(k) unless ensure_moved.has_key?(k)
+          end
+
+          moved.clear
+          next_moved.each { |k, v| moved[k] = v }
           next
         when "spawn"
           captured = [] of Tuple(String, String, CIR::Span)
@@ -640,7 +743,7 @@ module CrystalVerifier::Analysis
           next
         when "assign"
           if expr = stmt.expr
-            walk_moves_expr(fn, expr, var_types, moved, active_locks, reported)
+            return true if walk_moves_expr(fn, expr, var_types, moved, active_locks, reported, exiting_moved, break_state)
           end
           if target = stmt.target
             if !target.starts_with?('@') && !class_var_or_global?(target)
@@ -656,7 +759,7 @@ module CrystalVerifier::Analysis
           next
         when "ivar_assign"
           if expr = stmt.expr
-            walk_moves_expr(fn, expr, var_types, moved, active_locks, reported)
+            return true if walk_moves_expr(fn, expr, var_types, moved, active_locks, reported, exiting_moved, break_state)
           end
           if target = stmt.target
             check_use_after_move(fn, target, stmt.span, moved, active_locks, reported)
@@ -665,15 +768,16 @@ module CrystalVerifier::Analysis
         end
 
         if cond = stmt.cond
-          walk_moves_expr(fn, cond, var_types, moved, active_locks, reported)
+          return true if walk_moves_expr(fn, cond, var_types, moved, active_locks, reported, exiting_moved, break_state)
         end
         if expr = stmt.expr
-          walk_moves_expr(fn, expr, var_types, moved, active_locks, reported)
+          return true if walk_moves_expr(fn, expr, var_types, moved, active_locks, reported, exiting_moved, break_state)
         end
-        walk_moves_stmts(fn, stmt.body, var_types, moved, active_locks, reported)
-        walk_moves_stmts(fn, stmt.else_body, var_types, moved, active_locks, reported)
-        walk_moves_stmts(fn, stmt.ensure_body, var_types, moved, active_locks, reported)
+        return true if walk_moves_stmts(fn, stmt.body, var_types, moved, active_locks, reported, exiting_moved, break_state)
+        return true if walk_moves_stmts(fn, stmt.else_body, var_types, moved, active_locks, reported, exiting_moved, break_state)
+        return true if walk_moves_stmts(fn, stmt.ensure_body, var_types, moved, active_locks, reported, exiting_moved, break_state)
       end
+      false
     end
 
     private def walk_moves_expr(
@@ -683,10 +787,12 @@ module CrystalVerifier::Analysis
       moved : Hash(String, MoveRecord),
       active_locks : Array(String),
       reported : Set(Tuple(String, String, Int32, Int32)),
-    ) : Nil
+      exiting_moved : Hash(String, MoveRecord)? = nil,
+      break_state : BreakState? = nil,
+    ) : Bool
       if spawn_expr?(expr) || execution_context_spawn_expr?(expr)
         if target = expr.target
-          walk_moves_expr(fn, target, var_types, moved, active_locks, reported)
+          return true if walk_moves_expr(fn, target, var_types, moved, active_locks, reported, exiting_moved, break_state)
         end
         captured = [] of Tuple(String, String, CIR::Span)
         expr.args.each do |arg|
@@ -696,19 +802,19 @@ module CrystalVerifier::Analysis
           collect_moved_vars_from_stmts(fn, block, var_types, captured)
         end
         record_moves(fn, captured, "spawn", expr.span, var_types, moved, active_locks, reported)
-        return
+        return false
       end
 
       if channel_send_expr?(expr)
         if target = expr.target
-          walk_moves_expr(fn, target, var_types, moved, active_locks, reported)
+          return true if walk_moves_expr(fn, target, var_types, moved, active_locks, reported, exiting_moved, break_state)
         end
         captured = [] of Tuple(String, String, CIR::Span)
         expr.args.each do |arg|
           collect_moved_vars_from_expr(fn, arg, var_types, captured)
         end
         record_moves(fn, captured, "channel_send", expr.span, var_types, moved, active_locks, reported)
-        return
+        return false
       end
 
       case expr.kind
@@ -716,16 +822,18 @@ module CrystalVerifier::Analysis
         if name = expr.name
           check_use_after_move(fn, name, expr.span, moved, active_locks, reported)
         end
+        false
       else
         if target = expr.target
-          walk_moves_expr(fn, target, var_types, moved, active_locks, reported)
+          return true if walk_moves_expr(fn, target, var_types, moved, active_locks, reported, exiting_moved, break_state)
         end
         expr.args.each do |arg|
-          walk_moves_expr(fn, arg, var_types, moved, active_locks, reported)
+          return true if walk_moves_expr(fn, arg, var_types, moved, active_locks, reported, exiting_moved, break_state)
         end
         if block = expr.inlined_block
-          walk_moves_stmts(fn, block, var_types, moved, active_locks, reported)
+          return walk_moves_stmts(fn, block, var_types, moved, active_locks, reported, exiting_moved, break_state)
         end
+        false
       end
     end
 
