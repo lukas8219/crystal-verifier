@@ -1,0 +1,7 @@
+name: marten_st_to_mt_corpus
+repo: martenframework/marten
+url: https://github.com/martenframework/marten.git
+commit: b5062e7c23310fe831c744d01ff360c27b6e17ce
+entrypoint: src/marten_cli.cr
+targets:
+  - "Marten*"

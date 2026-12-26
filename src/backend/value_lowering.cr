@@ -95,6 +95,9 @@ module CrystalVerifier::Backend
       "universe", "extends", "from", "have", "show", "calc", "exists",
       "forall", "true", "false", "rec", "as", "at", "of", "to", "using",
       "renaming", "hiding", "only", "export", "scoped", "local",
+      "prefix", "infix", "infixl", "infixr", "postfix", "notation", "lemma",
+      "Type", "Prop", "Sort", "try", "catch", "finally", "break", "continue",
+      "unless", "mutual", "termination_by", "decreasing_by",
     }
 
     def self.decidable_primitive_type?(crystal_type : String) : Bool

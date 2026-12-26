@@ -34,20 +34,30 @@ module CrystalVerifier::Analysis
       @types_by_name = {} of String => CIR::TypeDef
       @funcs_by_id = {} of String => CIR::Function
       @funcs_by_owner_and_name = {} of Tuple(String, String) => Array(CIR::Function)
+      @parents_map = {} of String => Array(String)
+      @descendants = {} of String => Array(String)
 
       @incoming = {} of String => Array(CallEdge)
       @externally_callable = Set(String).new
       @yield_locks = {} of Tuple(String, String) => YieldLockSummary
 
-      @mod.types.each { |td| @types_by_name[td.name] = td }
+      @mod.types.each do |td|
+        @types_by_name[td.name] = td
+        if parents = td.parents
+          @parents_map[td.name] = parents
+          parents.each do |p|
+            (@descendants[p] ||= [] of String) << td.name
+          end
+        end
+      end
       @mod.functions.each do |fn|
         @funcs_by_id[fn.id] = fn
         (@funcs_by_owner_and_name[{fn.owner, fn.name}] ||= [] of CIR::Function) << fn
       end
     end
 
-    def self.compute(mod : CIR::Module) : Hash(String, Set(String))
-      new(mod).compute
+    def self.compute(mod : CIR::Module, skip_callers : Set(String) = Set(String).new) : Hash(String, Set(String))
+      new(mod).compute(skip_callers: skip_callers)
     end
 
     def self.compute_yield_locks(mod : CIR::Module) : Hash(Tuple(String, String), YieldLockSummary)
@@ -210,12 +220,13 @@ module CrystalVerifier::Analysis
       current
     end
 
-    def compute : Hash(String, Set(String))
+    def compute(skip_callers : Set(String) = Set(String).new) : Hash(String, Set(String))
       @incoming.clear
       @externally_callable.clear
       @yield_locks = compute_yield_locks
 
       @mod.functions.each do |caller_fn|
+        next if caller_fn.name == "initialize" || skip_callers.includes?(caller_fn.id)
         collect_external_from_calls_list(caller_fn)
         var_types, local_vars = collect_fn_var_types_and_locals(caller_fn)
         walk_stmts(caller_fn, caller_fn.body, var_types, local_vars, Set(String).new)
@@ -230,7 +241,7 @@ module CrystalVerifier::Analysis
         edges = @incoming[fn.id]?
         has_non_self_edge = edges ? edges.any? { |e| e.caller_id != fn.id } : false
 
-        if fn.name == "initialize" || @externally_callable.includes?(fn.id) || !has_non_self_edge
+        if fn.name == "initialize" || skip_callers.includes?(fn.id) || @externally_callable.includes?(fn.id) || !has_non_self_edge
           in_locks[fn.id] = Set(String).new
         else
           in_locks[fn.id] = nil # Top
@@ -300,10 +311,20 @@ module CrystalVerifier::Analysis
       result
     end
 
+    private def same_hierarchy?(owner_a : String, owner_b : String) : Bool
+      return true if owner_a == owner_b
+      base_a = EscapeAnalyzer.base_type_name(owner_a)
+      base_b = EscapeAnalyzer.base_type_name(owner_b)
+      return true if base_a == base_b
+      return true if @parents_map[owner_a]?.try(&.includes?(base_b)) || @parents_map[base_a]?.try(&.includes?(base_b))
+      return true if @descendants[owner_a]?.try(&.includes?(base_b)) || @descendants[base_a]?.try(&.includes?(base_b))
+      false
+    end
+
     private def collect_external_from_calls_list(caller_fn : CIR::Function) : Nil
       caller_fn.calls.each do |call_str|
         if fn = @funcs_by_id[call_str]?
-          @externally_callable << fn.id if fn.owner != caller_fn.owner
+          @externally_callable << fn.id unless same_hierarchy?(caller_fn.owner, fn.owner)
           next
         end
 
@@ -311,7 +332,7 @@ module CrystalVerifier::Analysis
           call_owner = call_str[0...idx]
           call_mname = call_str[(idx + 1)..]
           next if call_owner.empty? || call_mname.empty?
-          next if call_owner == "self" || call_owner == caller_fn.owner
+          next if call_owner == "self" || same_hierarchy?(caller_fn.owner, call_owner)
 
           mark_external_by_owner_name(call_owner, call_mname)
           base_owner = EscapeAnalyzer.base_type_name(call_owner)
@@ -629,10 +650,18 @@ module CrystalVerifier::Analysis
 
       target = expr.target
       if self_call_target?(target)
-        callees = resolve_overloads(caller_fn.owner, method_name, expr.args.size)
-        callees.each do |callee_fn|
-          next if callee_fn.name == "initialize"
-          (@incoming[callee_fn.id] ||= [] of CallEdge) << CallEdge.new(caller_fn.id, held_self_locks.dup)
+        owners = [caller_fn.owner]
+        if descs = @descendants[caller_fn.owner]?
+          owners.concat(descs)
+        end
+        if parents = @parents_map[caller_fn.owner]?
+          owners.concat(parents)
+        end
+        owners.uniq.each do |own|
+          resolve_overloads(own, method_name, expr.args.size).each do |callee_fn|
+            next if callee_fn.name == "initialize"
+            (@incoming[callee_fn.id] ||= [] of CallEdge) << CallEdge.new(caller_fn.id, held_self_locks.dup)
+          end
         end
         return
       end

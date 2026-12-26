@@ -573,12 +573,18 @@ module CrystalVerifier::Analysis
       when "cvar", "global"
         name = expr.name || return nil
         return {name, tname}
-      when "path"
+      when "path", "const"
         name = expr.name || return nil
         return {"const:#{name}", tname}
       when "assign_expr"
         if name = expr.name
           return {name, tname} if name.starts_with?("@@") || name.starts_with?('$')
+        end
+      when "block"
+        if first = expr.inlined_block.try(&.first?)
+          if first.kind.in?("assign", "ivar_assign") && (name = first.target)
+            return {name, tname} if name.starts_with?("@@") || name.starts_with?('$')
+          end
         end
       end
       nil
@@ -629,7 +635,7 @@ module CrystalVerifier::Analysis
         if obj = target.target
           owner = if obj.kind == "var" && obj.name == "self" && !fn.owner.empty?
                     fn.owner
-                  elsif obj.kind == "path" && (oname = obj.name)
+                  elsif obj.kind.in?("path", "const") && (oname = obj.name)
                     oname
                   elsif !obj.type_name.empty? && obj.type_name != "Unknown"
                     obj.type_name.rchop(".class").rchop(":Module")
@@ -870,7 +876,7 @@ module CrystalVerifier::Analysis
         name = target.name || target.kind
         tname = resolve_type(target.type_name, var_types[name]?)
         return {name, tname, nil}
-      when "path"
+      when "path", "const"
         if ginfo = global_collection_from_expr(target)
           return {ginfo[0], ginfo[1], nil}
         end
