@@ -295,16 +295,7 @@ module CrystalVerifier::Backend
       "[]?" => "index?",
     }
 
-    LEAN_KEYWORDS = Set{
-      "abbrev", "by", "calc", "class", "def", "deriving", "do", "else",
-      "end", "example", "exists", "export", "extends", "for", "fun", "have",
-      "if", "import", "in", "inductive", "infix", "infixl", "infixr",
-      "instance", "let", "lemma", "macro", "match", "mut", "namespace",
-      "noncomputable", "notation", "open", "postfix", "prefix", "private",
-      "protected", "rec", "return", "section", "set_option", "show",
-      "structure", "syntax", "then", "theorem", "type", "universe",
-      "variable", "where", "with",
-    }
+    LEAN_KEYWORDS = ValueLowering::LEAN_KEYWORDS
 
     UNSOUND_EFFECTS = Set{
       CIR::Effect::UnsafePtr,

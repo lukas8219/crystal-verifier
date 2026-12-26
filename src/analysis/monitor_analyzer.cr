@@ -631,6 +631,31 @@ module CrystalVerifier::Analysis
       end
     end
 
+    LOG_RECEIVERS = Set{"Log", "LOG", "@log", "logger", "Logger"}
+
+    PURE_QUERY_METHODS = Set{
+      "===", "==", "!=", "<=>", "<", "<=", ">", ">=",
+      "+", "-", "*", "/", "//", "%", "&", "|", "^", "~",
+      "size", "bytesize", "length", "empty?", "nil?", "zero?", "closed?",
+      "object_id", "hash", "to_s", "to_slice", "to_i", "to_i8", "to_i16",
+      "to_i32", "to_i64", "to_i128", "to_u8", "to_u16", "to_u32", "to_u64",
+      "to_u128", "to_f", "to_f32", "to_f64", "chr", "ord", "inspect",
+      "starts_with?", "ends_with?", "includes?", "has_key?", "key?",
+      "keys", "values", "dup", "clone", "strip", "chomp", "downcase",
+      "upcase", "interpolation", "split", "join", "source",
+    }
+
+    PURE_CONTAINER_BASES = Set{"Hash", "Array", "Set", "Deque"}
+
+    PURE_CONTAINER_METHODS = Set{
+      "new", "delete", "delete_at", "clear", "add", "push", "<<", "pop",
+      "shift", "unshift", "[]", "[]=", "[]?", "each", "each_key",
+      "each_value", "select", "reject", "map", "any?", "all?", "none?",
+      "count", "first", "first?", "last", "last?", "empty?", "size",
+    }
+
+    PURE_FILE_METHODS = Set{"join", "basename", "dirname", "extname", "expand_path"}
+
     private def external_call_or_callback?(
       fn : CIR::Function,
       expr : CIR::Expr,
@@ -640,23 +665,69 @@ module CrystalVerifier::Analysis
       return true if method_name == "yield" || method_name == "call"
 
       if target = expr.target
-        tname = target.name || ""
+        tname = (target.name || "").lstrip(':')
         return false if tname == "self"
-
-        # Any call routed through an instance variable (e.g. `@dead_letter.route`)
-        # or a parameter/local whose type is not `fn.owner` is an external call.
-        return true if target.kind == "ivar"
+        return false if LOG_RECEIVERS.includes?(tname)
 
         recv_type = resolve_expr_type(target, fn.owner, var_types)
-        if !recv_type.empty? && recv_type != "Unknown"
-          base = EscapeAnalyzer.base_type_name(recv_type)
-          return base != fn.owner && !EscapeAnalyzer::PRIMITIVE_VALUE_TYPES.includes?(base)
+        base = if !recv_type.empty? && recv_type != "Unknown"
+                 EscapeAnalyzer.base_type_name(recv_type)
+               else
+                 ""
+               end
+
+        return false if base == fn.owner && !base.empty?
+        return false if base.starts_with?("Log")
+        return false if EscapeAnalyzer::PRIMITIVE_VALUE_TYPES.includes?(base)
+        return false if EscapeAnalyzer::BUILTIN_IMMUTABLE_TYPES.includes?(base)
+        return false if base.in?("Atomic", "Range", "Path", "Regex", "Symbol", "Char", "IO::Memory")
+        return false if recv_type.starts_with?("Atomic(")
+        return false if !base.empty? && @types_by_name[base]?.try(&.kind) == CIR::TypeKind::Enum
+        return false if (base == "File" || tname == "File") && PURE_FILE_METHODS.includes?(method_name)
+        return false if method_name == "new" && (PURE_CONTAINER_BASES.includes?(base) || base.in?("Range", "String"))
+        return false if PURE_CONTAINER_BASES.includes?(base) && PURE_CONTAINER_METHODS.includes?(method_name)
+        return false if PURE_QUERY_METHODS.includes?(method_name) && expr.inlined_block.nil?
+
+        # Leaf pure/read-only callees on known receiver types cannot re-enter the monitor.
+        callees = resolve_callees(fn, expr, var_types)
+        if !callees.empty? && callees.all? { |c| pure_readonly_callee?(c) }
+          return false
         end
 
         return true
       end
 
       false
+    end
+
+    private def pure_readonly_callee?(callee : CIR::Function) : Bool
+      return false unless callee.body.size <= 3
+      callee.effects.each do |eff|
+        return false if eff.in?(CIR::Effect::SharedMut, CIR::Effect::LocalMut, CIR::Effect::CanYield, CIR::Effect::UnsafePtr)
+      end
+      callee.body.all? { |s| pure_readonly_stmt?(s) }
+    end
+
+    private def pure_readonly_stmt?(stmt : CIR::Stmt) : Bool
+      return false unless stmt.kind.in?("expr", "return", "if")
+      return false if stmt.cond.try { |e| !pure_readonly_expr?(e) }
+      return false if stmt.expr.try { |e| !pure_readonly_expr?(e) }
+      stmt.body.all? { |s| pure_readonly_stmt?(s) } && stmt.else_body.all? { |s| pure_readonly_stmt?(s) }
+    end
+
+    private def pure_readonly_expr?(expr : CIR::Expr) : Bool
+      case expr.kind
+      when "ivar", "var", "self", "lit_int", "lit_bool", "lit_nil", "lit_string", "lit_float", "const"
+        true
+      when "call"
+        m = expr.name || ""
+        return false unless PURE_QUERY_METHODS.includes?(m) && expr.inlined_block.nil?
+        (expr.target.nil? || pure_readonly_expr?(expr.target.not_nil!)) && expr.args.all? { |a| pure_readonly_expr?(a) }
+      when "prim"
+        (expr.target.nil? || pure_readonly_expr?(expr.target.not_nil!)) && expr.args.all? { |a| pure_readonly_expr?(a) }
+      else
+        false
+      end
     end
 
     private def emit_reentrant_hold_diagnostics(

@@ -221,4 +221,68 @@ describe CrystalVerifier::Analysis::UnusedResultAnalyzer do
     rv_diags.any? { |d| d.message.includes?("App::Service#attach`") && d.message.includes?("call_bad") }.should be_true
     rv_diags.any? { |d| d.message.includes?("App::Registry#attach") && d.message.includes?("call_bad") }.should be_true
   end
+
+  it "flags empty-body while try_send? on unbuffered channels without flagging break/coalescing/RV001" do
+    src = <<-CR
+      class Channel(T)
+        def try_send?(value : T) : Bool
+          true
+        end
+      end
+
+      module App
+        class QueueBox
+          @count = 0
+
+          def pop_item : Bool
+            return false if @count <= 0
+            @count -= 1
+            true
+          end
+        end
+
+        class Dispatcher
+          @handoff = Channel(Int32).new
+          @wake = Channel(Nil).new(1)
+          @box = QueueBox.new
+
+          def bad_empty_while(item : Int32)
+            while @handoff.try_send? item
+            end
+          end
+
+          def ok_break_while(item : Int32)
+            while @handoff.try_send? item
+              break
+            end
+          end
+
+          def ok_coalescing_while
+            while @wake.try_send? nil
+            end
+          end
+
+          def ok_pop_loop
+            while @box.pop_item
+            end
+          end
+        end
+      end
+
+      d = App::Dispatcher.new
+      d.bad_empty_while(1)
+      d.ok_break_while(1)
+      d.ok_coalescing_while
+      d.ok_pop_loop
+      CR
+
+    diags = analyze_snippet(src, targets: ["App*"])
+    ch_diags = diags.select { |d| d.code == URA::CODE_IGNORED_TRY_SEND }
+    rv_diags = diags.select { |d| d.code == URA::CODE_IGNORED_FAILURE_BOOL }
+
+    ch_diags.size.should eq(1)
+    ch_diags.first.message.should contain("App::Dispatcher#bad_empty_while")
+    ch_diags.first.message.should contain("unbuffered (capacity=0)")
+    rv_diags.should be_empty
+  end
 end

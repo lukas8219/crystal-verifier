@@ -384,7 +384,9 @@ module CrystalVerifier::Frontend
       ivars = type.instance_vars
       ivars.keys.sort.each do |ivar_name|
         ivar = ivars[ivar_name]
-        ivar_type = ivar.type?.try(&.to_s) || "Unknown"
+        ivar_type_obj = ivar.type?
+        ivar_type = ivar_type_obj.try(&.to_s) || "Unknown"
+        byte_size = ivar_type_obj.try { |t| (t.reference_like? && !t.nil_type?) ? 8 : nil }
         guarded_by = @manifest.try(&.guarded_by["#{type}##{ivar_name}"]?)
         span = ivar.location.try { |l| span_from_loc(l) }
         channel_capacity = if ivar_type.lstrip(':').starts_with?("Channel(")
@@ -395,6 +397,7 @@ module CrystalVerifier::Frontend
         fields << CIR::Field.new(
           name: ivar_name,
           type_name: ivar_type,
+          byte_size: byte_size,
           guarded_by: guarded_by,
           immutable: false,
           span: span,
@@ -452,11 +455,14 @@ module CrystalVerifier::Frontend
       return fields unless cvars
       cvars.keys.sort.each do |cvar_name|
         cvar = cvars[cvar_name]
+        cvar_type_obj = cvar.type?
+        byte_size = cvar_type_obj.try { |t| (t.reference_like? && !t.nil_type?) ? 8 : nil }
         guarded_by = @manifest.try(&.guarded_by["#{type}::#{cvar_name}"]?)
         span = cvar.location.try { |l| span_from_loc(l) }
         fields << CIR::Field.new(
           name: cvar_name,
-          type_name: cvar.type?.try(&.to_s) || "Unknown",
+          type_name: cvar_type_obj.try(&.to_s) || "Unknown",
+          byte_size: byte_size,
           guarded_by: guarded_by,
           immutable: false,
           span: span,
