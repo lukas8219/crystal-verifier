@@ -50,7 +50,7 @@ module CrystalVerifier::Analysis
     end
   end
 
-  # General CIR static bug hunter covering BUG001-BUG005 with dominating
+  # General CIR static bug hunter covering BUG001-BUG006 with dominating
   # path-guard tracking and Tricorder-style state-root clustering.
   class BugHunter
     RULE_DIV_BY_ZERO      = "BUG001"
@@ -58,6 +58,7 @@ module CrystalVerifier::Analysis
     RULE_NARROWING_CAST   = "BUG003"
     RULE_BLOCKING_IN_LOCK = "BUG004"
     RULE_LOCK_NO_ENSURE   = "BUG005"
+    RULE_FS_TOCTOU        = "BUG006"
 
     BLOCKING_CALL_NAMES = Set{
       "sleep", "receive", "receive?", "gets", "read_line", "connect",
@@ -78,22 +79,74 @@ module CrystalVerifier::Analysis
       "UInt128" => {128, false},
     }
 
+    FLOAT_TYPES = Set{"Float32", "Float64"}
+
     private struct PathFacts
       property nonzero : Set(String)
       property non_nil : Set(String)
       property bounded : Set(String)
       property yielded_since_check : Set(String)
+      property non_negative : Set(String)
+      property float_not_nan : Set(String)
+      property float_lower_bounded : Set(String)
+      property float_upper_bounded : Set(String)
+      property checked_file_exists : Set(String)
 
       def initialize(
         @nonzero = Set(String).new,
         @non_nil = Set(String).new,
         @bounded = Set(String).new,
         @yielded_since_check = Set(String).new,
+        @non_negative = Set(String).new,
+        @float_not_nan = Set(String).new,
+        @float_lower_bounded = Set(String).new,
+        @float_upper_bounded = Set(String).new,
+        @checked_file_exists = Set(String).new,
       )
       end
 
       def dup : PathFacts
-        PathFacts.new(@nonzero.dup, @non_nil.dup, @bounded.dup, @yielded_since_check.dup)
+        PathFacts.new(
+          @nonzero.dup,
+          @non_nil.dup,
+          @bounded.dup,
+          @yielded_since_check.dup,
+          @non_negative.dup,
+          @float_not_nan.dup,
+          @float_lower_bounded.dup,
+          @float_upper_bounded.dup,
+          @checked_file_exists.dup,
+        )
+      end
+
+      def copy_from(other : PathFacts) : Nil
+        @nonzero = other.nonzero
+        @non_nil = other.non_nil
+        @bounded = other.bounded
+        @yielded_since_check = other.yielded_since_check
+        @non_negative = other.non_negative
+        @float_not_nan = other.float_not_nan
+        @float_lower_bounded = other.float_lower_bounded
+        @float_upper_bounded = other.float_upper_bounded
+        @checked_file_exists = other.checked_file_exists
+      end
+
+      def intersect_from(a : PathFacts, b : PathFacts) : Nil
+        @nonzero = a.nonzero & b.nonzero
+        @non_nil = a.non_nil & b.non_nil
+        @bounded = a.bounded & b.bounded
+        @non_negative = a.non_negative & b.non_negative
+        @float_not_nan = a.float_not_nan & b.float_not_nan
+        @float_lower_bounded = a.float_lower_bounded & b.float_lower_bounded
+        @float_upper_bounded = a.float_upper_bounded & b.float_upper_bounded
+        @checked_file_exists = a.checked_file_exists & b.checked_file_exists
+      end
+
+      def invalidate(target : String) : Nil
+        prefix = "#{target}."
+        {@non_negative, @float_not_nan, @float_lower_bounded, @float_upper_bounded, @checked_file_exists}.each do |set|
+          set.reject! { |k| k == target || k.starts_with?(prefix) }
+        end
       end
     end
 
@@ -255,19 +308,11 @@ module CrystalVerifier::Analysis
             then_exits = walk_stmts(fn, s.body, vt, then_facts, active_lock, exec_ctx)
             else_exits = walk_stmts(fn, s.else_body, vt, else_facts, active_lock, exec_ctx)
             if then_exits && !else_exits
-              facts.nonzero = else_facts.nonzero
-              facts.non_nil = else_facts.non_nil
-              facts.bounded = else_facts.bounded
-              facts.yielded_since_check = else_facts.yielded_since_check
+              facts.copy_from(else_facts)
             elsif else_exits && !then_exits
-              facts.nonzero = then_facts.nonzero
-              facts.non_nil = then_facts.non_nil
-              facts.bounded = then_facts.bounded
-              facts.yielded_since_check = then_facts.yielded_since_check
+              facts.copy_from(then_facts)
             elsif !then_exits && !else_exits
-              facts.nonzero = then_facts.nonzero & else_facts.nonzero
-              facts.non_nil = then_facts.non_nil & else_facts.non_nil
-              facts.bounded = then_facts.bounded & else_facts.bounded
+              facts.intersect_from(then_facts, else_facts)
             end
             return true if then_exits && else_exits
             next
@@ -285,6 +330,10 @@ module CrystalVerifier::Analysis
           if e = s.expr
             walk_expr(fn, e, vt, facts, active_lock, exec_ctx)
             if t = s.target
+              facts.invalidate(t)
+              if !t.starts_with?('@') && !t.starts_with?('$') && non_negative_stdlib_call?(e)
+                facts.non_negative << t
+              end
               if e.kind.in?("lit_int", "lit_string", "lit_bool") || (e.kind == "call" && e.name == "new")
                 facts.non_nil << t
                 facts.yielded_since_check.delete(t)
@@ -367,7 +416,24 @@ module CrystalVerifier::Analysis
           end
         end
       elsif expr.kind == "call"
+        if (del_key = file_delete_target_key(expr)) && facts.checked_file_exists.includes?(del_key)
+          emit(
+            RULE_FS_TOCTOU,
+            "medium",
+            "FILESYSTEM_TOCTOU",
+            "#{fn.owner}##{fn.name}:#{del_key}",
+            fn,
+            expr.span,
+            "Check-then-delete TOCTOU race: `File.#{expr.name}(#{del_key})` guarded by `File.exists?`/`File.file?`; the file may change between check and delete.",
+            "Replace with `File.delete?(#{del_key})` directly (handles missing files atomically without a prior stat check).",
+          )
+        end
         mname = expr.name || ""
+        if expr.args.empty? && CAST_TARGET_TYPES.has_key?(mname)
+          if (src = expr.target) && FLOAT_TYPES.includes?(resolve_operand_type(fn, src, vt))
+            check_narrowing_cast(fn, expr, vt, facts)
+          end
+        end
         recv_name = expr.target.try(&.name) || ""
         recv_type = expr.target.try(&.type_name) || ""
         unless LOG_RECEIVERS.includes?(recv_name)
@@ -400,11 +466,13 @@ module CrystalVerifier::Analysis
     end
 
     CAST_TARGET_TYPES = {
+      "to_i"    => "Int32",
       "to_i8"   => "Int8",
       "to_i16"  => "Int16",
       "to_i32"  => "Int32",
       "to_i64"  => "Int64",
       "to_i128" => "Int128",
+      "to_u"    => "UInt32",
       "to_u8"   => "UInt8",
       "to_u16"  => "UInt16",
       "to_u32"  => "UInt32",
@@ -549,7 +617,7 @@ module CrystalVerifier::Analysis
       src = expr.target || expr.args[0]?
       return unless src
       return if src.kind == "lit_int"
-      src_t = src.type_name.empty? || src.type_name == "Unknown" ? (src.name ? vt[src.name]? || "" : "") : src.type_name
+      src_t = resolve_operand_type(fn, src, vt)
       dst_t = if !expr.type_name.empty? && expr.type_name != "Unknown"
                 expr.type_name
               elsif m = expr.name
@@ -557,14 +625,42 @@ module CrystalVerifier::Analysis
               else
                 ""
               end
-      src_info = INT_INFO[src_t]?
       dst_info = INT_INFO[dst_t]?
-      return unless src_info && dst_info
-      src_w, src_s = src_info
+      return unless dst_info
       dst_w, dst_s = dst_info
+
+      if FLOAT_TYPES.includes?(src_t)
+        return if src.kind == "lit_float"
+        key = expr_fact_key(src) || src.name
+        if key && facts.float_not_nan.includes?(key) && facts.float_lower_bounded.includes?(key) && facts.float_upper_bounded.includes?(key)
+          return
+        end
+        label = key || src.kind
+        min_bound = dst_s ? "#{dst_t}::MIN" : "0"
+        emit(
+          RULE_NARROWING_CAST,
+          "medium",
+          "UNGUARDED_NARROWING_CAST",
+          "#{fn.owner}##{fn.name}:#{key || dst_t}",
+          fn,
+          expr.span,
+          "Unchecked float-to-integer cast from `#{src_t}` to `#{dst_t}` on `#{label}` without a dominating finite/range check (raises on NaN, Infinity, or out-of-range values).",
+          "Guard with `#{key || "val"}.finite? && #{key || "val"} >= #{min_bound} && #{key || "val"} <= #{dst_t}::MAX` before converting to `#{dst_t}`.",
+        )
+        return
+      end
+
+      src_info = INT_INFO[src_t]?
+      return unless src_info
+      src_w, src_s = src_info
       narrowing = src_w > dst_w || (src_s && !dst_s)
       return unless narrowing
       name = src.name
+      # Mirror PathEnv's IO.copy(...) >= 0 contract: non-narrowing signed->unsigned casts are safe.
+      if src_w <= dst_w && src_s && !dst_s
+        return if non_negative_stdlib_call?(src)
+        return if name && facts.non_negative.includes?(name)
+      end
       return if name && facts.bounded.includes?(name)
       msg, fix = if src_w <= dst_w && src_s && !dst_s
                    {
@@ -642,9 +738,73 @@ module CrystalVerifier::Analysis
       scan_explicit_locks(expr.inlined_block.not_nil!, in_ensure, &blk) if expr.inlined_block
     end
 
+    private def non_negative_stdlib_call?(expr : CIR::Expr) : Bool
+      return false unless expr.kind == "call" && expr.name == "copy"
+      obj = expr.target || return false
+      tname = obj.type_name
+      tlabel = (obj.name || "").lstrip(':')
+      tname == "IO" || tname.starts_with?("IO::") || tname == "IO.class" || tlabel == "IO"
+    end
+
+    private def file_receiver?(expr : CIR::Expr) : Bool
+      tname = expr.type_name
+      tlabel = (expr.name || "").lstrip(':')
+      tname == "File.class" || (expr.kind == "const" && tlabel == "File")
+    end
+
+    private def file_exists_predicate_key(expr : CIR::Expr) : String?
+      return nil unless expr.kind == "call" && expr.name.try(&.in?("exists?", "file?")) && expr.args.size == 1
+      tgt = expr.target || return nil
+      return nil unless file_receiver?(tgt)
+      expr_fact_key(expr.args[0])
+    end
+
+    private def file_delete_target_key(expr : CIR::Expr) : String?
+      return nil unless expr.kind == "call" && expr.name.try(&.in?("delete", "unlink")) && expr.args.size == 1
+      tgt = expr.target || return nil
+      return nil unless file_receiver?(tgt)
+      expr_fact_key(expr.args[0])
+    end
+
+    private def finite_numeric_bound?(expr : CIR::Expr) : Bool
+      case expr.kind
+      when "lit_int"
+        true
+      when "lit_float"
+        raw = expr.value.try(&.to_s) || ""
+        !raw.includes?("Infinity") && !raw.includes?("NaN")
+      when "const"
+        n = expr.name || ""
+        (n.ends_with?("::MAX") || n.ends_with?("::MIN")) && !n.includes?("Float")
+      else
+        false
+      end
+    end
+
     private def apply_cond_facts(cond : CIR::Expr, facts : PathFacts, positive : Bool) : Nil
+      if cond.kind == "block" && (blk = cond.inlined_block) && blk.size == 2
+        first, last = blk[0], blk[1]
+        if first.kind == "assign" && (t = first.target) && (rhs = first.expr) &&
+           last.kind == "expr" && (le = last.expr) && le.kind == "var" && le.name == t
+          apply_cond_facts(rhs, facts, positive: positive)
+          return
+        end
+      end
+
       if cond.kind == "prim" && cond.op == CIR::PrimOp::BoolNot && (inner = cond.args.first?)
         apply_cond_facts(inner, facts, positive: !positive)
+        return
+      end
+
+      if cond.kind == "prim" && cond.op == CIR::PrimOp::BoolAnd && positive && cond.args.size == 2
+        apply_cond_facts(cond.args[0], facts, positive: true)
+        apply_cond_facts(cond.args[1], facts, positive: true)
+        return
+      end
+
+      if cond.kind == "prim" && cond.op == CIR::PrimOp::BoolOr && !positive && cond.args.size == 2
+        apply_cond_facts(cond.args[0], facts, positive: false)
+        apply_cond_facts(cond.args[1], facts, positive: false)
         return
       end
 
@@ -664,7 +824,17 @@ module CrystalVerifier::Analysis
           if recv_name = cond.target.try(&.name)
             facts.nonzero << recv_name
           end
-        elsif cond.args.empty? && !m.in?("nil?", "zero?", "empty?") && positive
+        elsif m == "finite?" && positive
+          if (tgt = cond.target) && (key = expr_fact_key(tgt))
+            facts.float_not_nan << key
+          end
+        elsif m == "negative?" && !positive
+          if (tgt = cond.target) && (key = expr_fact_key(tgt))
+            facts.float_lower_bounded << key
+          end
+        elsif positive && (file_key = file_exists_predicate_key(cond))
+          facts.checked_file_exists << file_key
+        elsif cond.args.empty? && !m.in?("nil?", "zero?", "empty?", "finite?", "negative?") && positive
           if key = expr_fact_key(cond)
             facts.non_nil << key
             facts.yielded_since_check.delete(key)
@@ -686,6 +856,39 @@ module CrystalVerifier::Analysis
             end
           end
           return
+        end
+        if (lhs_key = expr_fact_key(lhs)) && finite_numeric_bound?(rhs)
+          if op.in?(CIR::PrimOp::Lt, CIR::PrimOp::Lte)
+            if positive
+              facts.float_not_nan << lhs_key
+              facts.float_upper_bounded << lhs_key
+            else
+              facts.float_lower_bounded << lhs_key
+            end
+          elsif op.in?(CIR::PrimOp::Gt, CIR::PrimOp::Gte)
+            if positive
+              facts.float_not_nan << lhs_key
+              facts.float_lower_bounded << lhs_key
+            else
+              facts.float_upper_bounded << lhs_key
+            end
+          end
+        elsif (rhs_key = expr_fact_key(rhs)) && finite_numeric_bound?(lhs)
+          if op.in?(CIR::PrimOp::Gt, CIR::PrimOp::Gte)
+            if positive
+              facts.float_not_nan << rhs_key
+              facts.float_upper_bounded << rhs_key
+            else
+              facts.float_lower_bounded << rhs_key
+            end
+          elsif op.in?(CIR::PrimOp::Lt, CIR::PrimOp::Lte)
+            if positive
+              facts.float_not_nan << rhs_key
+              facts.float_lower_bounded << rhs_key
+            else
+              facts.float_upper_bounded << rhs_key
+            end
+          end
         end
         rhs_val = parse_int_lit(rhs)
         if op == CIR::PrimOp::Neq && positive && lhs.name && rhs_val == 0

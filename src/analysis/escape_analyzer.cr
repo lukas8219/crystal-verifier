@@ -294,7 +294,67 @@ module CrystalVerifier::Analysis
         end
 
         var_types = collect_var_types(fn)
-        scan_stmts_for_roots(fn, fn.body, var_types, in_spawn: false, spawn_locals: Set(String).new)
+        outer_locals = collect_outer_locals(fn)
+        scan_stmts_for_roots(
+          fn,
+          fn.body,
+          var_types,
+          in_spawn: false,
+          spawn_locals: Set(String).new,
+          in_callback: false,
+          outer_locals: outer_locals,
+        )
+      end
+    end
+
+    private def collect_outer_locals(fn : CIR::Function) : Set(String)
+      locals = Set(String).new
+      fn.params.each do |p|
+        locals << p.name unless p.name.starts_with?('@') || p.name.starts_with?('$')
+      end
+      collect_outer_locals_stmts(fn.body, locals)
+      locals
+    end
+
+    private def collect_outer_locals_stmts(stmts : Array(CIR::Stmt), locals : Set(String)) : Nil
+      stmts.each do |stmt|
+        case stmt.kind
+        when "spawn"
+          if expr = stmt.expr
+            collect_outer_locals_expr(expr, locals)
+          end
+          next
+        when "assign"
+          if (target = stmt.target) && !target.starts_with?('@') && !target.starts_with?('$') && !target.includes?('[')
+            locals << target
+          end
+        end
+        if cond = stmt.cond
+          collect_outer_locals_expr(cond, locals)
+        end
+        if expr = stmt.expr
+          collect_outer_locals_expr(expr, locals)
+        end
+        collect_outer_locals_stmts(stmt.body, locals)
+        collect_outer_locals_stmts(stmt.else_body, locals)
+        collect_outer_locals_stmts(stmt.ensure_body, locals)
+      end
+    end
+
+    private def collect_outer_locals_expr(expr : CIR::Expr, locals : Set(String)) : Nil
+      if expr.kind == "assign_expr" && (name = expr.name) && !name.starts_with?('@') && !name.starts_with?('$') && !name.includes?('[')
+        locals << name
+      end
+      if target = expr.target
+        collect_outer_locals_expr(target, locals)
+      end
+      expr.args.each do |arg|
+        collect_outer_locals_expr(arg, locals)
+      end
+      if block = expr.inlined_block
+        is_concurrent_block = (expr.kind == "call" && CALLBACK_METHODS.includes?(expr.name || "")) ||
+                              spawn_expr?(expr) || execution_context_expr?(expr)
+        collect_outer_locals_stmts(block, locals) unless is_concurrent_block
       end
     end
 
@@ -304,6 +364,8 @@ module CrystalVerifier::Analysis
       var_types : Hash(String, String),
       in_spawn : Bool,
       spawn_locals : Set(String),
+      in_callback : Bool = false,
+      outer_locals : Set(String) = Set(String).new,
     ) : Nil
       stmts.each do |stmt|
         if target = stmt.target
@@ -321,8 +383,21 @@ module CrystalVerifier::Analysis
             if expr = stmt.expr
               record_var_type(var_types, target, expr.type_name)
               if in_spawn
-                scan_expr_for_roots(fn, expr, var_types, in_spawn: true, spawn_locals: spawn_locals)
-                spawn_locals << target
+                scan_expr_for_roots(
+                  fn,
+                  expr,
+                  var_types,
+                  in_spawn: true,
+                  spawn_locals: spawn_locals,
+                  in_callback: in_callback,
+                  outer_locals: outer_locals,
+                )
+                if in_callback && outer_locals.includes?(target)
+                  mark_local_escaped(fn.id, target)
+                  mark_referenced_types_shared(var_types[target]? || expr.type_name, "outer local #{target} reassigned in callback in #{fn.id}")
+                else
+                  spawn_locals << target
+                end
                 track_alias_if_shared_ivar(fn, target, expr)
                 next
               end
@@ -337,7 +412,8 @@ module CrystalVerifier::Analysis
           if expr = stmt.expr
             escape_expr_roots(fn, expr, var_types, "captured by spawn in #{fn.id}")
           end
-          scan_stmts_for_roots(fn, stmt.body, var_types, in_spawn: true, spawn_locals: Set(String).new)
+          enclosing = in_callback ? (outer_locals | spawn_locals) : outer_locals
+          scan_stmts_for_roots(fn, stmt.body, var_types, in_spawn: true, spawn_locals: Set(String).new, in_callback: false, outer_locals: enclosing)
           next
         when "channel_send"
           if expr = stmt.expr
@@ -346,14 +422,14 @@ module CrystalVerifier::Analysis
         end
 
         if cond = stmt.cond
-          scan_expr_for_roots(fn, cond, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals)
+          scan_expr_for_roots(fn, cond, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals, in_callback: in_callback, outer_locals: outer_locals)
         end
         if expr = stmt.expr
-          scan_expr_for_roots(fn, expr, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals)
+          scan_expr_for_roots(fn, expr, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals, in_callback: in_callback, outer_locals: outer_locals)
         end
-        scan_stmts_for_roots(fn, stmt.body, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals)
-        scan_stmts_for_roots(fn, stmt.else_body, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals)
-        scan_stmts_for_roots(fn, stmt.ensure_body, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals)
+        scan_stmts_for_roots(fn, stmt.body, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals, in_callback: in_callback, outer_locals: outer_locals)
+        scan_stmts_for_roots(fn, stmt.else_body, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals, in_callback: in_callback, outer_locals: outer_locals)
+        scan_stmts_for_roots(fn, stmt.ensure_body, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals, in_callback: in_callback, outer_locals: outer_locals)
       end
     end
 
@@ -375,6 +451,8 @@ module CrystalVerifier::Analysis
       var_types : Hash(String, String),
       in_spawn : Bool,
       spawn_locals : Set(String),
+      in_callback : Bool = false,
+      outer_locals : Set(String) = Set(String).new,
     ) : Nil
       if expr_class_var_or_global?(expr)
         mark_call_shared(fn.id, "references #{expr.name}")
@@ -388,7 +466,12 @@ module CrystalVerifier::Analysis
         end
       elsif in_spawn && expr.kind == "var"
         if name = expr.name
-          unless spawn_locals.includes?(name)
+          is_captured = if in_callback
+                          outer_locals.includes?(name) && !spawn_locals.includes?(name)
+                        else
+                          !spawn_locals.includes?(name)
+                        end
+          if is_captured
             mark_local_escaped(fn.id, name)
             mark_referenced_types_shared(var_types[name]? || expr.type_name, "local #{name} captured in spawn in #{fn.id}")
           end
@@ -398,13 +481,14 @@ module CrystalVerifier::Analysis
       if expr.kind == "call" && CALLBACK_METHODS.includes?(expr.name || "") && !expr.inlined_block.nil?
         mark_call_shared(fn.id, "registers concurrent callback #{expr.name || "proc"}")
         expr.args.each do |arg|
-          scan_expr_for_roots(fn, arg, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals)
+          scan_expr_for_roots(fn, arg, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals, in_callback: in_callback, outer_locals: outer_locals)
         end
         if block = expr.inlined_block
-          scan_stmts_for_roots(fn, block, var_types, in_spawn: true, spawn_locals: Set(String).new)
+          enclosing = in_callback ? (outer_locals | spawn_locals) : outer_locals
+          scan_stmts_for_roots(fn, block, var_types, in_spawn: true, spawn_locals: Set(String).new, in_callback: true, outer_locals: enclosing)
         end
         if target = expr.target
-          scan_expr_for_roots(fn, target, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals)
+          scan_expr_for_roots(fn, target, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals, in_callback: in_callback, outer_locals: outer_locals)
         end
         return
       end
@@ -415,10 +499,11 @@ module CrystalVerifier::Analysis
           escape_expr_roots(fn, arg, var_types, "captured by #{expr.name || "spawn"} in #{fn.id}")
         end
         if block = expr.inlined_block
-          scan_stmts_for_roots(fn, block, var_types, in_spawn: true, spawn_locals: Set(String).new)
+          enclosing = in_callback ? (outer_locals | spawn_locals) : outer_locals
+          scan_stmts_for_roots(fn, block, var_types, in_spawn: true, spawn_locals: Set(String).new, in_callback: false, outer_locals: enclosing)
         end
         if target = expr.target
-          scan_expr_for_roots(fn, target, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals)
+          scan_expr_for_roots(fn, target, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals, in_callback: in_callback, outer_locals: outer_locals)
         end
         return
       end
@@ -428,19 +513,19 @@ module CrystalVerifier::Analysis
           escape_expr_roots(fn, arg, var_types, "sent via Channel#send in #{fn.id}")
         end
         if target = expr.target
-          scan_expr_for_roots(fn, target, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals)
+          scan_expr_for_roots(fn, target, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals, in_callback: in_callback, outer_locals: outer_locals)
         end
         return
       end
 
       if target = expr.target
-        scan_expr_for_roots(fn, target, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals)
+        scan_expr_for_roots(fn, target, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals, in_callback: in_callback, outer_locals: outer_locals)
       end
       expr.args.each do |arg|
-        scan_expr_for_roots(fn, arg, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals)
+        scan_expr_for_roots(fn, arg, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals, in_callback: in_callback, outer_locals: outer_locals)
       end
       if block = expr.inlined_block
-        scan_stmts_for_roots(fn, block, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals)
+        scan_stmts_for_roots(fn, block, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals, in_callback: in_callback, outer_locals: outer_locals)
       end
     end
 

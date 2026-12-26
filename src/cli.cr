@@ -623,7 +623,7 @@ module CrystalVerifier::CLI
     ).audit
     mon_diags = CrystalVerifier::Analysis::MonitorAnalyzer.audit(mod, manifest: manifest)
     lock_diags = CrystalVerifier::Analysis::LockGraph.analyze(mod)
-    sg_diags = CrystalVerifier::Frontend::SubsetGate.check(mod)
+    sg_diags = CrystalVerifier::Frontend::SubsetGate.check(mod, escaping_only: true)
     proto_diags = CrystalVerifier::Analysis::UnusedResultAnalyzer.new(mod).audit
 
     all_diags = (mod.diagnostics + mt_diags + mon_diags + lock_diags + sg_diags + proto_diags)

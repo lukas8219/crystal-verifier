@@ -178,4 +178,117 @@ describe CrystalVerifier::Frontend::SubsetGate do
 
     CrystalVerifier::Frontend::SubsetGate.check(mod).should be_empty
   end
+
+  it "suppresses local non-escaping mutating Hash.new only when escaping_only is true" do
+    sp = CIR::Span.new("src/memo.cr", 10, 5)
+    mut_block = [
+      CIR::Stmt.new(
+        kind: "expr",
+        expr: CIR::Expr.new(
+          kind: "call",
+          type_name: "Int32",
+          name: "[]=",
+          target: CIR::Expr.new(kind: "var", type_name: "Hash(String, Int32)", name: "h", span: sp),
+          args: [
+            CIR::Expr.new(kind: "var", type_name: "String", name: "k", span: sp),
+            CIR::Expr.new(kind: "lit_int", type_name: "Int32", value: JSON::Any.new("1"), span: sp),
+          ],
+          span: sp,
+        ),
+        span: sp,
+      ),
+    ]
+    hash_new = CIR::Expr.new(
+      kind: "call",
+      type_name: "Hash(String, Int32)",
+      name: "new",
+      target: CIR::Expr.new(kind: "const", type_name: "Hash(String, Int32).class", name: "Hash(String, Int32)", span: sp),
+      inlined_block: mut_block,
+      span: sp,
+    )
+    assign_local = CIR::Stmt.new(kind: "assign", target: "memo", expr: hash_new, span: sp)
+    lookup_in_each = CIR::Stmt.new(
+      kind: "expr",
+      expr: CIR::Expr.new(
+        kind: "call",
+        type_name: "Nil",
+        name: "each",
+        target: CIR::Expr.new(kind: "var", type_name: "Array(String)", name: "items", span: sp),
+        inlined_block: [
+          CIR::Stmt.new(
+            kind: "expr",
+            expr: CIR::Expr.new(
+              kind: "call",
+              type_name: "Nil",
+              name: "consume",
+              args: [
+                CIR::Expr.new(
+                  kind: "call",
+                  type_name: "Int32",
+                  name: "[]",
+                  target: CIR::Expr.new(kind: "var", type_name: "Hash(String, Int32)", name: "memo", span: sp),
+                  args: [CIR::Expr.new(kind: "var", type_name: "String", name: "item", span: sp)],
+                  span: sp,
+                ),
+              ],
+              span: sp,
+            ),
+            span: sp,
+          ),
+        ],
+        span: sp,
+      ),
+      span: sp,
+    )
+    local_mod = make_module([make_fn("Worker#run", [assign_local, lookup_in_each])])
+    CrystalVerifier::Frontend::SubsetGate.check(local_mod).size.should eq(1)
+    CrystalVerifier::Frontend::SubsetGate.check(local_mod, escaping_only: true).should be_empty
+
+    # Returned via alias must still be flagged in escaping_only mode.
+    alias_stmt = CIR::Stmt.new(kind: "assign", target: "out", expr: CIR::Expr.new(kind: "var", type_name: "Hash(String, Int32)", name: "memo", span: sp), span: sp)
+    ret_stmt = CIR::Stmt.new(kind: "return", expr: CIR::Expr.new(kind: "var", type_name: "Hash(String, Int32)", name: "out", span: sp), span: sp)
+    ret_mod = make_module([make_fn("Worker#build", [assign_local, alias_stmt, ret_stmt])])
+    CrystalVerifier::Frontend::SubsetGate.check(ret_mod, escaping_only: true).size.should eq(1)
+
+    # Passed as call argument must still be flagged.
+    pass_stmt = CIR::Stmt.new(
+      kind: "expr",
+      expr: CIR::Expr.new(
+        kind: "call",
+        type_name: "Nil",
+        name: "store",
+        args: [CIR::Expr.new(kind: "var", type_name: "Hash(String, Int32)", name: "memo", span: sp)],
+        span: sp,
+      ),
+      span: sp,
+    )
+    pass_mod = make_module([make_fn("Worker#share", [assign_local, pass_stmt])])
+    CrystalVerifier::Frontend::SubsetGate.check(pass_mod, escaping_only: true).size.should eq(1)
+
+    # Captured inside spawn must still be flagged.
+    spawn_stmt = CIR::Stmt.new(
+      kind: "spawn",
+      body: [
+        CIR::Stmt.new(
+          kind: "expr",
+          expr: CIR::Expr.new(
+            kind: "call",
+            type_name: "Int32",
+            name: "[]",
+            target: CIR::Expr.new(kind: "var", type_name: "Hash(String, Int32)", name: "memo", span: sp),
+            args: [CIR::Expr.new(kind: "lit_string", type_name: "String", value: JSON::Any.new("k"), span: sp)],
+            span: sp,
+          ),
+          span: sp,
+        ),
+      ],
+      span: sp,
+    )
+    spawn_mod = make_module([make_fn("Worker#async", [assign_local, spawn_stmt])])
+    CrystalVerifier::Frontend::SubsetGate.check(spawn_mod, escaping_only: true).size.should eq(1)
+
+    # Assigned directly to an ivar must still be flagged.
+    ivar_mod = make_module([make_fn("Worker#init_field", [CIR::Stmt.new(kind: "ivar_assign", target: "@cache", expr: hash_new, span: sp)])])
+    CrystalVerifier::Frontend::SubsetGate.check(ivar_mod, escaping_only: true).size.should eq(1)
+  end
 end

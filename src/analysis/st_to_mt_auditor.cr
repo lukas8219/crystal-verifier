@@ -1017,7 +1017,7 @@ module CrystalVerifier::Analysis
             next if protected_pair?(w, c)
             # A single access site only conflicts with itself if executed by multiple parallel instances
             # or when mutating a class/global collection across concurrent steady-state calls.
-            is_global_collection_write = w.is_collection_op && (state_root.includes?("::@@") || state_root.starts_with?('$'))
+            is_global_collection_write = w.is_collection_op && (state_root.includes?("::@@") || state_root.starts_with?('$') || state_root.starts_with?("const:"))
             if w.site_key == c.site_key && !w.in_multi_iter && accs.size == 1 && !w.is_lazy_memo && !is_global_collection_write
               next
             end
@@ -1503,6 +1503,13 @@ module CrystalVerifier::Analysis
       when "ivar", "cvar", "global"
         name = recv.name || return nil
         return canonical_var_root(fn.owner, name, var_types)
+      when "const", "path"
+        name = recv.name || return nil
+        tname = resolve_expr_type(recv, var_types)
+        return nil if tname.empty? || tname == "Unknown" || tname.ends_with?(".class")
+        base = EscapeAnalyzer.base_type_name(tname)
+        return nil unless UNSAFE_COLLECTIONS.includes?(base)
+        return {"const:#{name}", tname}
       when "call"
         mname = recv.name || return nil
         if recv.args.empty?
