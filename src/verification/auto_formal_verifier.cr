@@ -426,7 +426,8 @@ module CrystalVerifier::Verification
         next false if fn.id == "<main>" || fn.is_main == true
         next false if fn.name == "allocate" || (fn.span.file.empty? && fn.span.line == 0)
         next false if skip_file?(fn.span.file)
-        if !@library_mode && exec_ctx.has_closed_world_main && !exec_ctx.live_fns.includes?(fn.id)
+        is_targeted_manifest = (m = @manifest) && !m.targets.empty?
+        if !@library_mode && !is_targeted_manifest && exec_ctx.has_closed_world_main && !exec_ctx.live_fns.includes?(fn.id)
           next false
         end
         true

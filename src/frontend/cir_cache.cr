@@ -7,7 +7,7 @@ module CrystalVerifier::Frontend
   # compiler flags, manifest settings, shard.lock, and repo .cr source hashes.
   module CirCache
     CACHE_DIR = ".formal-cache"
-    VERSION   = "cir-cache-v3"
+    VERSION   = "cir-cache-v4"
 
     def self.compute_key(
       entrypoint : String,

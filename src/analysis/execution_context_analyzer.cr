@@ -78,7 +78,7 @@ module CrystalVerifier::Analysis
       "ws", "get", "post", "put", "delete", "patch", "options", "head",
       "add_route", "before_all", "after_all", "before_get", "before_post",
       "on_message", "on_close", "on_ping", "on_pong", "on_binary", "trap",
-      "on_terminate",
+      "on_terminate", "connect_listen",
     }
 
     LIVE_ROOT_METHOD_NAMES = Set{
@@ -767,7 +767,7 @@ module CrystalVerifier::Analysis
         mark_callback_block_concurrent(fn, blk, var_types, default_ctx, fn_contexts, fn_multi, concurrent_reachable)
         return
       end
-      if expr.kind == "call" && depth < 2 && (mname = expr.name) && mname != "spawn"
+      if expr.kind == "call" && depth < 8 && (mname = expr.name) && mname != "spawn"
         resolve_expr_targets(fn, expr, mname, var_types).each do |callee|
           next unless visited_cb.add?(callee.id)
           cvt = collect_var_types(callee)
@@ -1031,8 +1031,18 @@ module CrystalVerifier::Analysis
             resolve_hierarchy_targets(fn.owner, mname, res)
             resolve_hierarchy_targets(fn.owner, "initialize", res) if mname == "new"
           else
+            before_len = res.size
             resolve_hierarchy_targets(raw_clean, mname, res)
             resolve_hierarchy_targets(raw_clean, "initialize", res) if mname == "new"
+            if res.size == before_len && !fn.owner.empty? && fn.owner != "<main>" && fn.owner != "Program" && !raw_clean.starts_with?("::")
+              parts = fn.owner.split("::")
+              (parts.size - 1).downto(0) do |i|
+                cand = "#{parts[0..i].join("::")}::#{raw_clean}"
+                resolve_hierarchy_targets(cand, mname, res)
+                resolve_hierarchy_targets(cand, "initialize", res) if mname == "new"
+                break if res.size > before_len
+              end
+            end
           end
         end
       else

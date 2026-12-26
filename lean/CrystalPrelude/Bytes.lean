@@ -14,6 +14,27 @@ structure BytesView where
   offset : Nat
   len    : Nat
 
+instance : DecidableEq BytesView := fun a b =>
+  if hd : a.data.data = b.data.data then
+    if ho : a.offset = b.offset then
+      if hl : a.len = b.len then
+        isTrue (by
+          cases a; cases b
+          cases ‹ByteArray›; cases ‹ByteArray›
+          simp_all)
+      else
+        isFalse (fun h => hl (by cases h; rfl))
+    else
+      isFalse (fun h => ho (by cases h; rfl))
+  else
+    isFalse (fun h => hd (by cases h; rfl))
+
+instance : Repr BytesView where
+  reprPrec s prec :=
+    Repr.addAppParen
+      ("BytesView.mk " ++ reprArg s.data.data.toList ++ " " ++ reprArg s.offset ++ " " ++ reprArg s.len)
+      prec
+
 def BytesView.ofArray (xs : List UInt8) : BytesView :=
   let ba := ByteArray.mk xs.toArray
   ⟨ba, 0, ba.size⟩

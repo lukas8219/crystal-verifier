@@ -221,4 +221,53 @@ describe CrystalVerifier::Analysis::UnusedResultAnalyzer do
     rv_diags.any? { |d| d.message.includes?("App::Service#attach`") && d.message.includes?("call_bad") }.should be_true
     rv_diags.any? { |d| d.message.includes?("App::Registry#attach") && d.message.includes?("call_bad") }.should be_true
   end
+
+  it "emits RV002_EMPTY_RESCUE for empty bare or Exception rescues while ignoring narrow typed rescues" do
+    src = <<-CR
+      module App
+        class Worker
+          def empty_bare
+            begin
+              1
+            rescue
+            end
+          end
+
+          def empty_broad
+            begin
+              1
+            rescue ex : Exception
+            end
+          end
+
+          def empty_narrow
+            begin
+              1
+            rescue KeyError
+            end
+          end
+
+          def handled
+            begin
+              1
+            rescue ex
+              puts ex.message
+            end
+          end
+        end
+      end
+
+      w = App::Worker.new
+      w.empty_bare
+      w.empty_broad
+      w.empty_narrow
+      w.handled
+      CR
+
+    diags = analyze_snippet(src, targets: ["App*"])
+    er_diags = diags.select { |d| d.code == URA::CODE_EMPTY_RESCUE }
+    er_diags.size.should eq(2)
+    er_diags.any? { |d| d.message.includes?("App::Worker#empty_bare") }.should be_true
+    er_diags.any? { |d| d.message.includes?("App::Worker#empty_broad") }.should be_true
+  end
 end
