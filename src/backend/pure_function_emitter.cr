@@ -876,6 +876,7 @@ module CrystalVerifier::Backend
       end
 
       private def validate_function_header(fn : CIR::Function) : String?
+        return "synthetic main entrypoint is skipped" if fn.id == "<main>" || fn.is_main == true
         return "constructor initialize is skipped" if fn.name == "initialize"
         return "empty body" if fn.body.empty?
 
@@ -895,7 +896,7 @@ module CrystalVerifier::Backend
       end
 
       private def instance_method?(fn : CIR::Function) : Bool
-        return false if fn.owner.empty?
+        return false if fn.owner.empty? || fn.owner == "Program"
         if fn.id.includes?('#')
           true
         elsif fn.id.includes?('.')

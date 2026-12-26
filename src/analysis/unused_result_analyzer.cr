@@ -57,6 +57,7 @@ module CrystalVerifier::Analysis
       compute_failure_bool_fns
 
       @mod.functions.each do |fn|
+        next if fn.id == "<main>" || fn.is_main == true
         local_caps = {} of String => Int32
         collect_local_channel_caps(fn.body, local_caps)
         top_used = fn.return_type != "Nil" && fn.return_type != "Void"

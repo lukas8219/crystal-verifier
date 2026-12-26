@@ -40,6 +40,8 @@ module CrystalVerifier::Backend
       property vc_signature : String = ""
       property tier : String = "B_internal"
       property priority_hint : String = "P3-P4"
+      property is_unit_step_counter : Bool = false
+      property has_opaque_operand : Bool = false
 
       def initialize(
         @id : String,
@@ -52,6 +54,8 @@ module CrystalVerifier::Backend
         @vc_signature : String = "",
         @tier : String = "B_internal",
         @priority_hint : String = "P3-P4",
+        @is_unit_step_counter : Bool = false,
+        @has_opaque_operand : Bool = false,
       )
       end
     end
@@ -77,6 +81,7 @@ module CrystalVerifier::Backend
       property tier : String = "B_internal"
       property priority_hint : String = "P3-P4"
       property vc_signature : String = ""
+      property kind : String = "counterexample"
 
       def initialize(
         @vc_id : String,
@@ -97,6 +102,7 @@ module CrystalVerifier::Backend
         @tier : String = "B_internal",
         @priority_hint : String = "P3-P4",
         @vc_signature : String = "",
+        @kind : String = "counterexample",
       )
       end
 
@@ -158,6 +164,7 @@ module CrystalVerifier::Backend
       mod.types.each { |td| types_by_name[td.name] = td }
 
       mod.functions.each do |fn|
+        next if fn.id == "<main>" || fn.is_main == true
         extra = extra_facts_by_fn.try(&.[fn.id]?)
         owner_td = types_by_name[fn.owner]?
         obligations.concat(generate_for_function(fn, owner_td, extra))
@@ -180,6 +187,9 @@ module CrystalVerifier::Backend
         owner.fields.each do |f|
           env.register_var("@#{f.name.lstrip('@')}", f.type_name)
         end
+        owner.class_fields.try &.each do |f|
+          env.register_var(f.name, f.type_name)
+        end
       end
       extra_facts.try(&.each { |f| env.add_fact(f.lean_prop, f.crystal_text, f.vars_used, f.span) })
 
@@ -200,7 +210,7 @@ module CrystalVerifier::Backend
       case stmt.kind
       when "assign", "ivar_assign"
         if expr = stmt.expr
-          collect_from_expr(fn, expr, env, obligations, next_idx)
+          collect_from_expr(fn, expr, env, obligations, next_idx, assign_target: stmt.target)
         end
         if target = stmt.target
           return env.assign(target, stmt.expr)
@@ -289,6 +299,7 @@ module CrystalVerifier::Backend
       env : PathEnv,
       obligations : Array(VCObligation),
       next_idx : -> Int32,
+      assign_target : String? = nil,
     ) : Nil
       # Short-circuit boolean operators propagate left condition into right operand.
       if expr.kind == "prim" && expr.op == CIR::PrimOp::BoolAnd && expr.args.size == 2
@@ -328,10 +339,11 @@ module CrystalVerifier::Backend
 
       if expr.kind == "prim"
         if op = expr.op
-          if TARGET_OPS.includes?(op)
+          if TARGET_OPS.includes?(op) && !should_skip_op?(expr, op, env)
             idx = next_idx.call
             vc_id = build_vc_id(fn.id, idx, op)
-            theorem, active_guards, param_types, vc_sig = build_theorem(vc_id, fn, expr, op, env)
+            theorem, active_guards, param_types, vc_sig, has_opaque = build_theorem(vc_id, fn, expr, op, env)
+            is_counter = unit_step_counter?(fn, expr, op, assign_target, env)
             obligations << VCObligation.new(
               id: vc_id,
               fn_id: fn.id,
@@ -341,10 +353,103 @@ module CrystalVerifier::Backend
               active_guards: active_guards,
               param_types: param_types,
               vc_signature: vc_sig,
+              is_unit_step_counter: is_counter,
+              has_opaque_operand: has_opaque,
             )
           end
         end
       end
+    end
+
+    ARITH_DIV_OPS = Set{
+      CIR::PrimOp::AddChecked,
+      CIR::PrimOp::SubChecked,
+      CIR::PrimOp::MulChecked,
+      CIR::PrimOp::NegChecked,
+      CIR::PrimOp::FloorDiv,
+      CIR::PrimOp::FloorMod,
+      CIR::PrimOp::TruncDiv,
+      CIR::PrimOp::TruncMod,
+    }
+
+    private def self.resolve_expr_type_in_env(expr : CIR::Expr, env : PathEnv) : String
+      if (expr.kind == "var" || expr.kind == "ivar") && (v = expr.name)
+        ssa = env.current_ssa(v, expr.type_name)
+        return env.var_types[ssa]? || expr.type_name
+      end
+      expr.type_name
+    end
+
+    private def self.unit_step_counter?(
+      fn : CIR::Function,
+      expr : CIR::Expr,
+      op : CIR::PrimOp,
+      assign_target : String?,
+      env : PathEnv,
+    ) : Bool
+      return false unless op.in?(CIR::PrimOp::AddChecked, CIR::PrimOp::SubChecked)
+      return false unless tgt = assign_target
+      return false if tgt.empty? || tgt.starts_with?('@') || tgt.starts_with?('$')
+      return false if fn.params.any? { |p| p.name == tgt }
+      lhs = expr.target || expr.args[0]?
+      rhs = expr.target ? expr.args[0]? : expr.args[1]?
+      return false unless lhs && rhs
+      lhs_key = env.extract_var_name(lhs)
+      return false unless lhs_key && lhs_key == tgt
+      env.eval_const_int(rhs) == BigInt.new(1)
+    end
+
+    private def self.should_skip_op?(expr : CIR::Expr, op : CIR::PrimOp, env : PathEnv) : Bool
+      if ARITH_DIV_OPS.includes?(op)
+        lhs = expr.target || expr.args[0]?
+        rhs = expr.target ? expr.args[0]? : expr.args[1]?
+        return true if lhs && lhs.kind.in?("lit_string", "lit_char", "lit_float", "string_interp")
+        return true if rhs && rhs.kind.in?("lit_string", "lit_char", "lit_float", "string_interp")
+        lhs_t = lhs ? resolve_expr_type_in_env(lhs, env) : ""
+        rhs_t = rhs ? resolve_expr_type_in_env(rhs, env) : ""
+        et = expr.type_name
+        return true if !lhs_t.empty? && lhs_t != "Unknown" && !ValueLowering::INT_WIDTHS.has_key?(lhs_t)
+        return true if !rhs_t.empty? && rhs_t != "Unknown" && !ValueLowering::INT_WIDTHS.has_key?(rhs_t)
+        return true if !et.empty? && et != "Unknown" && !ValueLowering::INT_WIDTHS.has_key?(et)
+        has_int_evidence = ValueLowering::INT_WIDTHS.has_key?(et) ||
+                           ValueLowering::INT_WIDTHS.has_key?(lhs_t) ||
+                           ValueLowering::INT_WIDTHS.has_key?(rhs_t) ||
+                           (lhs && lhs.kind == "lit_int") ||
+                           (rhs && rhs.kind == "lit_int")
+        return true unless has_int_evidence
+
+        if op.in?(CIR::PrimOp::FloorDiv, CIR::PrimOp::TruncDiv, CIR::PrimOp::FloorMod, CIR::PrimOp::TruncMod)
+          if rhs && (rv = env.eval_const_int(rhs)) && rv > 0
+            return true
+          end
+          if rhs && rhs.name.try(&.includes?("SizeOf"))
+            return true
+          end
+          if rhs && rhs.kind == "call" && rhs.name.try(&.in?("size", "bytesize", "length")) && rhs.args.empty? && rhs.target.try(&.kind) == "const"
+            return true
+          end
+        elsif op.in?(CIR::PrimOp::AddChecked, CIR::PrimOp::SubChecked, CIR::PrimOp::MulChecked, CIR::PrimOp::NegChecked)
+          if env.eval_const_int(expr)
+            return true
+          end
+        end
+      elsif op == CIR::PrimOp::IntCastChecked
+        src_expr = expr.target || expr.args[0]?
+        return true if src_expr && src_expr.kind.in?("lit_string", "lit_char", "lit_float", "string_interp")
+        src_t = src_expr ? resolve_expr_type_in_env(src_expr, env) : ""
+        return true if !src_t.empty? && src_t != "Unknown" && !ValueLowering::INT_WIDTHS.has_key?(src_t)
+        has_src_int_evidence = ValueLowering::INT_WIDTHS.has_key?(src_t) || (src_expr && src_expr.kind == "lit_int")
+        return true unless has_src_int_evidence
+        dst_t = expr.type_name
+        return true unless ValueLowering::INT_WIDTHS.has_key?(dst_t)
+        src_w, src_signed = int_width_and_signed(src_t)
+        dst_w, dst_signed = int_width_and_signed(dst_t)
+        narrowing = src_w > dst_w ||
+                    (src_signed && !dst_signed) ||
+                    (src_w == dst_w && !src_signed && dst_signed)
+        return true unless narrowing
+      end
+      false
     end
 
     private def self.build_vc_id(fn_id : String, idx : Int32, op : CIR::PrimOp) : String
@@ -375,13 +480,14 @@ module CrystalVerifier::Backend
       expr : CIR::Expr,
       op : CIR::PrimOp,
       env : PathEnv,
-    ) : Tuple(String, Array(String), Hash(String, Tuple(String, String)), String)
+    ) : Tuple(String, Array(String), Hash(String, Tuple(String, String)), String, Bool)
       width, signed = int_width_and_signed(expr.type_name)
       used_vars = Set(String).new
       param_map = {} of String => Tuple(String, String)
       extra_params = [] of String
 
       local_env = env.dup
+      local_env.used_opaque_fallback = false
       header = "-- Source: #{expr.span} (#{fn.id} : #{op})"
       prop = case op
              when CIR::PrimOp::AddChecked
@@ -495,6 +601,10 @@ module CrystalVerifier::Backend
                  param_map[ssa] = {sraw, src_expr.type_name}
                  used_vars << ssa
                  extra_params << "(#{ssa} : Option Unit)"
+                 eff_t = (!src_expr.type_name.empty? && src_expr.type_name != "Unknown") ? src_expr.type_name : (local_env.var_types[ssa]? || "")
+                 if statically_non_nilable?(eff_t)
+                   local_env.add_fact("#{ssa}.isSome = true", "#{sraw} : #{eff_t} (non-nilable)", Set{ssa}, expr.span)
+                 end
                  "#{ssa}.isSome = true"
                else
                  extra_params << "(opt_val : Option Unit)"
@@ -547,7 +657,7 @@ module CrystalVerifier::Backend
       sig = params.empty? ? "" : " " + params.join(" ")
       theorem = "#{header}\ntheorem #{vc_id}#{sig} :\n    #{prop} := by\n  crystal_vc"
       vc_sig = "#{fn.id}|#{op}|#{prop}"
-      {theorem, active_guards, param_map, vc_sig}
+      {theorem, active_guards, param_map, vc_sig, local_env.used_opaque_fallback}
     end
 
     private def self.build_int_cast_prop(
@@ -679,6 +789,13 @@ module CrystalVerifier::Backend
               )
             else
               decoded = CounterexampleDecoder.decode(counterexample, ob.param_types)
+              kind = if ob.has_opaque_operand ||
+                        (ob.op.in?(CIR::PrimOp::NotNilChecked, CIR::PrimOp::UnionDowncastChecked) &&
+                        (full_msg.includes?("opaque") || counterexample.try(&.includes?("isSome")) || counterexample.try(&.includes?("isLeft"))))
+                       "opaque_abstraction"
+                     else
+                       "counterexample"
+                     end
               gap = GapEntry.new(
                 vc_id: ob.id,
                 fn_id: ob.fn_id,
@@ -698,6 +815,7 @@ module CrystalVerifier::Backend
                 tier: ob.tier,
                 priority_hint: ob.priority_hint,
                 vc_signature: ob.vc_signature,
+                kind: kind,
               )
               if existing_idx = entries_by_id[ob.id]?
                 if entries[existing_idx].counterexample.nil? && !counterexample.nil?
@@ -790,7 +908,15 @@ module CrystalVerifier::Backend
       nil
     end
 
-    private def self.default_lean_dir : String
+    private def self.statically_non_nilable?(t : String) : Bool
+      clean = t.strip
+      return false if clean.empty? || clean == "Unknown" || clean == "Nil" || clean == "Nilable"
+      return false if clean.ends_with?('?')
+      return false if clean.split('|').any? { |m| m.strip.strip('(').strip(')') == "Nil" }
+      true
+    end
+
+    def self.default_lean_dir : String
       cwd_lean = File.expand_path("lean", Dir.current)
       return cwd_lean if Dir.exists?(cwd_lean)
       File.expand_path("../../lean", __DIR__)

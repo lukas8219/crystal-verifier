@@ -29,12 +29,14 @@ module CrystalVerifier::Backend
     getter var_types : Hash(String, String)
     getter display_names : Hash(String, String)
     getter facts : Array(PathFact)
+    property used_opaque_fallback : Bool = false
 
     def initialize(
       @ssa_ver : Hash(String, Int32) = {} of String => Int32,
       @var_types : Hash(String, String) = {} of String => String,
       @display_names : Hash(String, String) = {} of String => String,
       @facts : Array(PathFact) = [] of PathFact,
+      @used_opaque_fallback : Bool = false,
     )
     end
 
@@ -44,13 +46,14 @@ module CrystalVerifier::Backend
         var_types: @var_types.dup,
         display_names: @display_names.dup,
         facts: @facts.dup,
+        used_opaque_fallback: @used_opaque_fallback,
       )
     end
 
     def self.sanitize_var(raw : String) : String
       clean = ValueLowering.sanitize_ident(raw.lstrip('@'))
       return "v" if clean.empty?
-      return "v_#{clean}" if clean[0].ascii_number?
+      return "v_#{clean}" if clean[0].ascii_number? || ValueLowering::LEAN_KEYWORDS.includes?(clean)
       clean
     end
 
@@ -169,19 +172,30 @@ module CrystalVerifier::Backend
              CIR::PrimOp::Eq, CIR::PrimOp::Neq
           assume_comparison(cond, negated)
         when CIR::PrimOp::UnionTagCheck
-          if target = cond.target
-            if v = extract_var_name(target)
-              ssa = current_ssa(v, target.type_name)
+          target = cond.target || cond.args[0]?
+          type_node = cond.target ? cond.args[0]? : cond.args[1]?
+          if target && (v = extract_var_name(target))
+            ssa = current_ssa(v, target.type_name)
+            type_arg = type_node.try(&.value.try(&.as_s?)) || "T"
+            if type_arg == "Nil"
+              prop = negated ? "#{ssa}.isSome = true" : "#{ssa}.isNone = true"
+              ctext = negated ? "!#{v}.nil?" : "#{v}.nil?"
+            else
               prop = negated ? "#{ssa}.isLeft = false" : "#{ssa}.isLeft = true"
-              type_arg = cond.args[0]?.try(&.value.try(&.as_s?)) || "T"
               ctext = negated ? "!#{v}.is_a?(#{type_arg})" : "#{v}.is_a?(#{type_arg})"
-              add_fact(prop, ctext, Set{ssa}, cond.span)
             end
+            add_fact(prop, ctext, Set{ssa}, cond.span)
           end
         end
       when "assign_expr"
         if inner = cond.args[0]?
           assume_in_place(inner, negated)
+        end
+      when "block"
+        if first = cond.inlined_block.try(&.first?)
+          if first.kind.in?("assign", "ivar_assign") && (inner = first.expr)
+            assume_in_place(inner, negated)
+          end
         end
       when "if"
         # Crystal 1.22.3 CleanupTransformer lowers `a || b` into:
@@ -192,8 +206,15 @@ module CrystalVerifier::Backend
         t_br = cond.args[0]?
         e_br = cond.args[1]?
         if c && t_br && e_br
-          temp_name = c.kind == "assign_expr" ? c.name : nil
-          inner_c = (c.kind == "assign_expr" && c.args[0]?) ? c.args[0] : c
+          temp_name : String? = nil
+          inner_c : CIR::Expr = c
+          if c.kind == "assign_expr"
+            temp_name = c.name
+            inner_c = c.args[0]? || c
+          elsif c.kind == "block" && (first = c.inlined_block.try(&.first?)) && first.kind.in?("assign", "ivar_assign") && (fe = first.expr)
+            temp_name = first.target
+            inner_c = fe
+          end
           is_or = (temp_name && t_br.kind == "var" && t_br.name == temp_name) ||
                   (t_br.kind == "lit_bool" && t_br.value.try(&.as_bool?) == true)
           is_and = (temp_name && e_br.kind == "var" && e_br.name == temp_name) ||
@@ -375,7 +396,40 @@ module CrystalVerifier::Backend
             end
           end
         when "call"
-          if (e.name == "size" || e.name == "bytesize") && (obj = e.target)
+          if e.name == "copy" &&
+             (e.target.try(&.name) == "IO" || e.target.try(&.type_name) == "IO.class")
+            ident = "io_copy_bytes"
+            idx = 1
+            while param_map.has_key?(ident)
+              ident = "io_copy_bytes_#{idx}"
+              idx += 1
+            end
+            copy_w = 64
+            param_map[ident] = {"IO.copy(...)", "Int64"}
+            used_vars << ident
+            add_fact("BitVec.sle (BitVec.ofInt 64 0) #{ident}", "IO.copy(...) >= 0", Set{ident}, e.span)
+            if target_width == copy_w
+              return ident
+            elsif target_width > copy_w
+              return extend_bv(ident, copy_w, target_width, true)
+            else
+              return "(#{ident}.truncate #{target_width})"
+            end
+          elsif e.name == "rand" && e.args.size == 1 && (bound = eval_const_int(e.args.first)) && bound > 0 && fits_int_bounds?(bound, target_width, target_signed)
+            ident = "rand_val"
+            idx = 1
+            while param_map.has_key?(ident)
+              ident = "rand_val_#{idx}"
+              idx += 1
+            end
+            param_map[ident] = {"rand(#{bound})", default_int_type(target_width, target_signed)}
+            used_vars << ident
+            cmp_ge = target_signed ? "BitVec.sle" : "BitVec.ule"
+            cmp_lt = target_signed ? "BitVec.slt" : "BitVec.ult"
+            add_fact("#{cmp_ge} 0##{target_width} #{ident}", "rand(#{bound}) >= 0", Set{ident}, e.span)
+            add_fact("#{cmp_lt} #{ident} #{bv_lit(bound, target_width)}", "rand(#{bound}) < #{bound}", Set{ident}, e.span)
+            return ident
+          elsif (e.name == "size" || e.name == "bytesize") && (obj = e.target)
             if col_raw = extract_var_name(obj)
               col_ssa = current_ssa(col_raw, obj.type_name)
               sz_var = PathEnv.size_var(col_ssa)
@@ -409,8 +463,28 @@ module CrystalVerifier::Backend
                 return dst_w == target_width ? casted : extend_bv(casted, dst_w, target_width, dst_s)
               end
             end
+          elsif (op = e.op) && op.in?(CIR::PrimOp::BitAnd, CIR::PrimOp::CrystalShr, CIR::PrimOp::CrystalShl)
+            lhs_e = e.target || e.args[0]?
+            rhs_e = e.target ? e.args[0]? : e.args[1]?
+            if lhs_e && rhs_e
+              if (rval = eval_const_int(rhs_e)) && rval >= 0
+                l = operand_to_lean(lhs_e, fallback_name, target_width, target_signed, used_vars, param_map)
+                r = bv_lit(rval, target_width)
+                lean_op = case op
+                          when CIR::PrimOp::BitAnd     then "&&&"
+                          when CIR::PrimOp::CrystalShr then ">>>"
+                          else                              "<<<"
+                          end
+                return "(#{l} #{lean_op} #{r})"
+              elsif op == CIR::PrimOp::BitAnd && (lval = eval_const_int(lhs_e)) && lval >= 0
+                r = operand_to_lean(rhs_e, fallback_name, target_width, target_signed, used_vars, param_map)
+                l = bv_lit(lval, target_width)
+                return "(#{l} &&& #{r})"
+              end
+            end
           end
         end
+        @used_opaque_fallback = true
       end
 
       unless param_map.has_key?(fallback_name)
@@ -441,12 +515,40 @@ module CrystalVerifier::Backend
       nil
     end
 
+    INT_CONSTANTS = {
+      "Int8::MIN"    => "-128",
+      "Int8::MAX"    => "127",
+      "Int16::MIN"   => "-32768",
+      "Int16::MAX"   => "32767",
+      "Int32::MIN"   => "-2147483648",
+      "Int32::MAX"   => "2147483647",
+      "Int64::MIN"   => "-9223372036854775808",
+      "Int64::MAX"   => "9223372036854775807",
+      "Int128::MIN"  => "-170141183460469231731687303715884105728",
+      "Int128::MAX"  => "170141183460469231731687303715884105727",
+      "UInt8::MIN"   => "0",
+      "UInt8::MAX"   => "255",
+      "UInt16::MIN"  => "0",
+      "UInt16::MAX"  => "65535",
+      "UInt32::MIN"  => "0",
+      "UInt32::MAX"  => "4294967295",
+      "UInt64::MIN"  => "0",
+      "UInt64::MAX"  => "18446744073709551615",
+      "UInt128::MIN" => "0",
+      "UInt128::MAX" => "340282366920938463463374607431768211455",
+    }
+
     # Folds constant integer expressions strictly when the exact BigInt result
     # fits within the expression's target Crystal integer bounds so real
     # constant overflows are never hidden.
     def eval_const_int(expr : CIR::Expr, depth : Int32 = 0) : BigInt?
       return nil if depth > 16
       return parse_int_literal(expr) if expr.kind == "lit_int"
+      if expr.kind.in?("path", "const") && (cn = expr.name)
+        if val_s = INT_CONSTANTS[cn.lstrip("::")]?
+          return val_s.to_big_i
+        end
+      end
       return nil unless expr.kind == "prim"
       op = expr.op || return nil
       return nil unless PathEnv.int_type?(expr.type_name)
@@ -719,12 +821,18 @@ module CrystalVerifier::Backend
             add_fact(format_cmp_prop(CIR::PrimOp::Gte, new_ssa, b_lean, signed), "#{raw_target} >= #{expr_display(b)}", used.dup, rhs.span)
           end
         end
+      when "rand"
+        if rhs.args.size == 1 && (bound = eval_const_int(rhs.args.first)) && bound > 0 && fits_int_bounds?(bound, w, signed)
+          add_fact(format_cmp_prop(CIR::PrimOp::Gte, new_ssa, "0##{w}", signed), "#{raw_target} >= 0", Set{new_ssa}, rhs.span)
+          add_fact(format_cmp_prop(CIR::PrimOp::Lt, new_ssa, bv_lit(bound, w), signed), "#{raw_target} < #{bound}", Set{new_ssa}, rhs.span)
+        end
       when "copy"
         if obj = rhs.target
           tname = obj.type_name
           tlabel = obj.name || ""
           if tname == "IO" || tname.starts_with?("IO::") || tname == "IO.class" || tlabel == "IO"
-            add_fact(format_cmp_prop(CIR::PrimOp::Gte, new_ssa, "0##{w}", signed), "#{raw_target} >= 0", Set{new_ssa}, rhs.span)
+            zero_lit = signed ? "(BitVec.ofInt #{w} 0)" : "0##{w}"
+            add_fact(format_cmp_prop(CIR::PrimOp::Gte, new_ssa, zero_lit, signed), "#{raw_target} >= 0", Set{new_ssa}, rhs.span)
           end
         end
       when "size", "bytesize"
