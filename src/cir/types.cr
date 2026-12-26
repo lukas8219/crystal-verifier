@@ -81,6 +81,7 @@ module CIR
     property guarded_by : String?
     property immutable : Bool
     property span : Span?
+    property channel_capacity : Int32?
 
     def initialize(
       @name : String,
@@ -89,6 +90,7 @@ module CIR
       @guarded_by : String? = nil,
       @immutable : Bool = false,
       @span : Span? = nil,
+      @channel_capacity : Int32? = nil,
     )
     end
   end

@@ -17,6 +17,7 @@ require "./analysis/mt_auditor"
 require "./analysis/monitor_analyzer"
 require "./analysis/lock_graph"
 require "./analysis/confinement_analyzer"
+require "./analysis/unused_result_analyzer"
 require "./lifecycle"
 
 module CrystalVerifier::CLI
@@ -454,8 +455,9 @@ module CrystalVerifier::CLI
     mon_diags = CrystalVerifier::Analysis::MonitorAnalyzer.audit(mod, manifest: manifest)
     lock_diags = CrystalVerifier::Analysis::LockGraph.analyze(mod)
     sg_diags = CrystalVerifier::Frontend::SubsetGate.check(mod)
+    proto_diags = CrystalVerifier::Analysis::UnusedResultAnalyzer.new(mod).audit
 
-    all_diags = (mod.diagnostics + mt_diags + mon_diags + lock_diags + sg_diags)
+    all_diags = (mod.diagnostics + mt_diags + mon_diags + lock_diags + sg_diags + proto_diags)
     by_code = Hash(String, Int32).new(0)
     all_diags.each { |d| by_code[d.code] += 1 }
 
@@ -801,7 +803,8 @@ module CrystalVerifier::CLI
     mon_diags = CrystalVerifier::Analysis::MonitorAnalyzer.audit(mod, manifest: manifest)
     lock_diags = CrystalVerifier::Analysis::LockGraph.analyze(mod)
     sg_diags = CrystalVerifier::Frontend::SubsetGate.check(mod)
-    all_diags = mod.diagnostics + mt_diags + mon_diags + lock_diags + sg_diags
+    proto_diags = CrystalVerifier::Analysis::UnusedResultAnalyzer.new(mod).audit
+    all_diags = mod.diagnostics + mt_diags + mon_diags + lock_diags + sg_diags + proto_diags
 
     if raw_b = manifest.baseline
       bpath = resolve_project_file(raw_b, mp, repo_dir, prefer_existing: true)

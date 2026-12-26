@@ -283,19 +283,65 @@ module CrystalVerifier::Frontend
       ivars = type.instance_vars
       ivars.keys.sort.each do |ivar_name|
         ivar = ivars[ivar_name]
+        ivar_type = ivar.type?.try(&.to_s) || "Unknown"
         guarded_by = @manifest.try(&.guarded_by["#{type}##{ivar_name}"]?)
         span = ivar.location.try { |l| span_from_loc(l) }
+        channel_capacity = if ivar_type.lstrip(':').starts_with?("Channel(")
+                             extract_channel_capacity(type, ivar_name)
+                           else
+                             nil
+                           end
         fields << CIR::Field.new(
           name: ivar_name,
-          type_name: ivar.type?.try(&.to_s) || "Unknown",
+          type_name: ivar_type,
           guarded_by: guarded_by,
           immutable: false,
           span: span,
+          channel_capacity: channel_capacity,
         )
       end
       fields
     rescue
       fields || [] of CIR::Field
+    end
+
+    private def extract_channel_capacity(type : Crystal::Type, ivar_name : String) : Int32?
+      return nil unless type.responds_to?(:get_instance_var_initializer)
+      init = type.get_instance_var_initializer(ivar_name)
+      return nil unless init
+      node : Crystal::ASTNode = init.value
+      loop do
+        case node
+        when Crystal::Cast
+          node = node.obj
+        when Crystal::Expressions
+          last = node.expressions.last?
+          return nil unless last
+          node = last
+        when Crystal::Call
+          if (expanded = node.expanded) && !expanded.same?(node)
+            node = expanded
+          else
+            break
+          end
+        else
+          break
+        end
+      end
+      return nil unless node.is_a?(Crystal::Call) && node.name == "new"
+      if named_args = node.named_args
+        if cap_arg = named_args.find { |na| na.name == "capacity" }
+          val = cap_arg.value
+          return val.as(Crystal::NumberLiteral).value.to_i? if val.is_a?(Crystal::NumberLiteral)
+          return nil
+        end
+      end
+      return 0 if node.args.empty?
+      first = node.args.first
+      return first.as(Crystal::NumberLiteral).value.to_i? if first.is_a?(Crystal::NumberLiteral)
+      nil
+    rescue
+      nil
     end
 
     private def extract_def(owner : String, d : Crystal::Def, overload_idx : Int32, is_class_method : Bool = false) : Nil
