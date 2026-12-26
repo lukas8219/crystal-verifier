@@ -1,0 +1,7 @@
+name: sidekiq_st_to_mt_corpus
+repo: mperham/sidekiq.cr
+url: https://github.com/mperham/sidekiq.cr.git
+commit: 62468bdeb22cd02f00b81dbcb4c34d75e36c8ba0
+entrypoint: examples/sidekiq.cr
+targets:
+  - "Sidekiq*"

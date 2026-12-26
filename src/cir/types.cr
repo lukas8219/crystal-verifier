@@ -103,6 +103,8 @@ module CIR
     property includes_comparable : Bool
     property variants : Array(String)
     property fields : Array(Field)
+    @[JSON::Field(emit_null: false)]
+    property class_fields : Array(Field)?
     property invariants : Array(String)
     property annotations : Array(String)
     property span : Span
@@ -117,6 +119,7 @@ module CIR
       @includes_comparable : Bool = false,
       @variants : Array(String) = [] of String,
       @fields : Array(Field) = [] of Field,
+      @class_fields : Array(Field)? = nil,
       @invariants : Array(String) = [] of String,
       @annotations : Array(String) = [] of String,
     )
@@ -172,6 +175,12 @@ module CIR
     property target : String?
     property lock_name : String?
     property lock_is_reentrant : Bool
+    @[JSON::Field(emit_null: false)]
+    property lock_mode : String?
+    @[JSON::Field(emit_null: false)]
+    property execution_context : String?
+    @[JSON::Field(emit_null: false)]
+    property context_id : String?
     property expr : Expr?
     property cond : Expr?
     property body : Array(Stmt)
@@ -186,6 +195,9 @@ module CIR
       @target : String? = nil,
       @lock_name : String? = nil,
       @lock_is_reentrant : Bool = false,
+      @lock_mode : String? = nil,
+      @execution_context : String? = nil,
+      @context_id : String? = nil,
       @expr : Expr? = nil,
       @cond : Expr? = nil,
       @body : Array(Stmt) = [] of Stmt,
@@ -212,6 +224,8 @@ module CIR
     property body : Array(Stmt)
     property span : Span
     property drift_hash : String?
+    @[JSON::Field(emit_null: false)]
+    property is_main : Bool?
 
     def initialize(
       @id : String,
@@ -227,6 +241,7 @@ module CIR
       @guarded_locks : Array(String) = [] of String,
       @calls : Array(String) = [] of String,
       @drift_hash : String? = nil,
+      @is_main : Bool? = nil,
     )
     end
   end

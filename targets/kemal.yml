@@ -1,0 +1,15 @@
+name: kemal_st_to_mt_corpus
+repo: kemalcr/kemal
+url: https://github.com/kemalcr/kemal.git
+commit: e9833bf866d8ec78c42573ddd325233ade017239
+entrypoint: examples/websocket-chat/app.cr
+targets:
+  - "Kemal*"
+shared_roots:
+  - "Kemal::Config"
+  - "Kemal::RouteHandler"
+  - "Kemal::FilterHandler"
+  - "Kemal::WebSocketHandler"
+  - "Kemal::InitHandler"
+  - "Kemal::StaticFileHandler"
+  - "Kemal::Handler"

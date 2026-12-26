@@ -104,6 +104,7 @@ module CrystalVerifier::Backend
     def self.generate(mod : CIR::Module) : Array(VCObligation)
       obligations = [] of VCObligation
       mod.functions.each do |fn|
+        next if fn.id == "<main>" || fn.is_main == true
         obligations.concat(generate_for_function(fn))
       end
       obligations

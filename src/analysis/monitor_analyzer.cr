@@ -325,12 +325,17 @@ module CrystalVerifier::Analysis
 
     def check_reentrant_holds : Array(CIR::Diagnostic)
       diagnostics = [] of CIR::Diagnostic
+      return diagnostics if @reentrant_locks.empty?
+
       seen = Set(Tuple(String, Int32, Int32, String)).new
+      entry_fns = compute_reentrant_entry_fns
 
       @mod.functions.each do |fn|
+        next unless entry_fns.includes?(fn.id)
         stacks = {} of Tuple(String, String) => Array(ReentrantFrame)
         exited = {} of Tuple(String, String) => ExitedReentrant
         active_fns = Set{fn.id}
+        visited_states = Set(String).new
         var_types = collect_fn_var_types(fn)
         walk_reentrant_stmts(
           fn: fn,
@@ -339,6 +344,7 @@ module CrystalVerifier::Analysis
           stacks: stacks,
           exited: exited,
           active_fns: active_fns,
+          visited_states: visited_states,
           diagnostics: diagnostics,
           seen: seen,
         )
@@ -346,6 +352,101 @@ module CrystalVerifier::Analysis
 
       diagnostics.sort_by! { |d| {d.span.file, d.span.line, d.span.column, d.code, d.message} }
       diagnostics
+    end
+
+    private def compute_reentrant_entry_fns : Set(String)
+      direct = Set(String).new
+      reverse_callers = {} of String => Array(String)
+
+      @mod.functions.each do |fn|
+        direct << fn.id if stmts_contain_reentrant_sync?(fn.owner, fn.body)
+        var_types = collect_fn_var_types(fn)
+        callees = Set(String).new
+        collect_reentrant_callees_from_stmts(fn, fn.body, var_types, callees)
+        callees.each do |cid|
+          (reverse_callers[cid] ||= [] of String) << fn.id
+        end
+      end
+
+      reachable = direct.dup
+      queue = direct.to_a
+      while cur = queue.pop?
+        if callers = reverse_callers[cur]?
+          callers.each do |caller_id|
+            unless reachable.includes?(caller_id)
+              reachable << caller_id
+              queue << caller_id
+            end
+          end
+        end
+      end
+      reachable
+    end
+
+    private def stmts_contain_reentrant_sync?(owner : String, stmts : Array(CIR::Stmt)) : Bool
+      stmts.any? do |stmt|
+        if stmt.kind == "sync"
+          raw_lock = stmt.lock_name || "@lock"
+          norm_lock = LockGraph.normalize_lock_name(raw_lock)
+          return true if stmt.lock_is_reentrant || @reentrant_locks.includes?({owner, norm_lock})
+        end
+        stmts_contain_reentrant_sync?(owner, stmt.body) ||
+          stmts_contain_reentrant_sync?(owner, stmt.else_body) ||
+          stmts_contain_reentrant_sync?(owner, stmt.ensure_body) ||
+          (stmt.cond.try { |e| expr_contains_reentrant_sync?(owner, e) } || false) ||
+          (stmt.expr.try { |e| expr_contains_reentrant_sync?(owner, e) } || false)
+      end
+    end
+
+    private def expr_contains_reentrant_sync?(owner : String, expr : CIR::Expr) : Bool
+      (expr.target.try { |e| expr_contains_reentrant_sync?(owner, e) } || false) ||
+        expr.args.any? { |a| expr_contains_reentrant_sync?(owner, a) } ||
+        (expr.inlined_block.try { |b| stmts_contain_reentrant_sync?(owner, b) } || false)
+    end
+
+    private def collect_reentrant_callees_from_stmts(
+      fn : CIR::Function,
+      stmts : Array(CIR::Stmt),
+      var_types : Hash(String, String),
+      out_set : Set(String),
+    ) : Nil
+      stmts.each do |stmt|
+        collect_reentrant_callees_from_expr(fn, stmt.cond.not_nil!, var_types, out_set) if stmt.cond
+        collect_reentrant_callees_from_expr(fn, stmt.expr.not_nil!, var_types, out_set) if stmt.expr
+        collect_reentrant_callees_from_stmts(fn, stmt.body, var_types, out_set)
+        collect_reentrant_callees_from_stmts(fn, stmt.else_body, var_types, out_set)
+        collect_reentrant_callees_from_stmts(fn, stmt.ensure_body, var_types, out_set)
+      end
+    end
+
+    private def collect_reentrant_callees_from_expr(
+      fn : CIR::Function,
+      expr : CIR::Expr,
+      var_types : Hash(String, String),
+      out_set : Set(String),
+    ) : Nil
+      collect_reentrant_callees_from_expr(fn, expr.target.not_nil!, var_types, out_set) if expr.target
+      expr.args.each { |a| collect_reentrant_callees_from_expr(fn, a, var_types, out_set) }
+      if expr.kind == "call"
+        resolve_callees(fn, expr, var_types).each { |c| out_set << c.id }
+      end
+      collect_reentrant_callees_from_stmts(fn, expr.inlined_block.not_nil!, var_types, out_set) if expr.inlined_block
+    end
+
+    private def reentrant_state_key(
+      fn_id : String,
+      stacks : Hash(Tuple(String, String), Array(ReentrantFrame)),
+      exited : Hash(Tuple(String, String), ExitedReentrant),
+    ) : String
+      stack_parts = [] of String
+      stacks.each do |k, frames|
+        next if frames.empty?
+        depth = frames.size >= 2 ? 2 : 1
+        stack_parts << "#{k[0]}##{k[1]}:#{depth}"
+      end
+      stack_parts.sort!
+      exited_parts = exited.keys.map { |k| "#{k[0]}##{k[1]}" }.sort!
+      "#{fn_id}|#{stack_parts.join(",")}|#{exited_parts.join(",")}"
     end
 
     private def collect_reentrant_locks : Set(Tuple(String, String))
@@ -399,6 +500,7 @@ module CrystalVerifier::Analysis
       stacks : Hash(Tuple(String, String), Array(ReentrantFrame)),
       exited : Hash(Tuple(String, String), ExitedReentrant),
       active_fns : Set(String),
+      visited_states : Set(String),
       diagnostics : Array(CIR::Diagnostic),
       seen : Set(Tuple(String, Int32, Int32, String)),
     ) : Nil
@@ -413,7 +515,7 @@ module CrystalVerifier::Analysis
           if is_reentrant
             stack = (stacks[key] ||= [] of ReentrantFrame)
             stack << ReentrantFrame.new(fn.owner, norm_lock, fn.id, stmt.span)
-            walk_reentrant_stmts(fn, stmt.body, var_types, stacks, exited, active_fns, diagnostics, seen)
+            walk_reentrant_stmts(fn, stmt.body, var_types, stacks, exited, active_fns, visited_states, diagnostics, seen)
             stack.pop
 
             # If an ancestor caller or enclosing sync STILL holds this reentrant
@@ -430,39 +532,39 @@ module CrystalVerifier::Analysis
               exited.delete(key)
             end
           else
-            walk_reentrant_stmts(fn, stmt.body, var_types, stacks, exited, active_fns, diagnostics, seen)
+            walk_reentrant_stmts(fn, stmt.body, var_types, stacks, exited, active_fns, visited_states, diagnostics, seen)
           end
         when "if"
           if cond = stmt.cond
-            walk_reentrant_expr(fn, cond, var_types, stacks, exited, active_fns, diagnostics, seen)
+            walk_reentrant_expr(fn, cond, var_types, stacks, exited, active_fns, visited_states, diagnostics, seen)
           end
           then_exited = exited.dup
           else_exited = exited.dup
-          walk_reentrant_stmts(fn, stmt.body, var_types, stacks, then_exited, active_fns, diagnostics, seen)
-          walk_reentrant_stmts(fn, stmt.else_body, var_types, stacks, else_exited, active_fns, diagnostics, seen)
+          walk_reentrant_stmts(fn, stmt.body, var_types, stacks, then_exited, active_fns, visited_states, diagnostics, seen)
+          walk_reentrant_stmts(fn, stmt.else_body, var_types, stacks, else_exited, active_fns, visited_states, diagnostics, seen)
           then_exited.each { |k, v| exited[k] ||= v }
           else_exited.each { |k, v| exited[k] ||= v }
         when "while"
           if cond = stmt.cond
-            walk_reentrant_expr(fn, cond, var_types, stacks, exited, active_fns, diagnostics, seen)
+            walk_reentrant_expr(fn, cond, var_types, stacks, exited, active_fns, visited_states, diagnostics, seen)
           end
           loop_exited = exited.dup
-          walk_reentrant_stmts(fn, stmt.body, var_types, stacks, loop_exited, active_fns, diagnostics, seen)
+          walk_reentrant_stmts(fn, stmt.body, var_types, stacks, loop_exited, active_fns, visited_states, diagnostics, seen)
           loop_exited.each { |k, v| exited[k] ||= v }
         when "try_ensure"
-          walk_reentrant_stmts(fn, stmt.body, var_types, stacks, exited, active_fns, diagnostics, seen)
-          walk_reentrant_stmts(fn, stmt.else_body, var_types, stacks, exited, active_fns, diagnostics, seen)
-          walk_reentrant_stmts(fn, stmt.ensure_body, var_types, stacks, exited, active_fns, diagnostics, seen)
+          walk_reentrant_stmts(fn, stmt.body, var_types, stacks, exited, active_fns, visited_states, diagnostics, seen)
+          walk_reentrant_stmts(fn, stmt.else_body, var_types, stacks, exited, active_fns, visited_states, diagnostics, seen)
+          walk_reentrant_stmts(fn, stmt.ensure_body, var_types, stacks, exited, active_fns, visited_states, diagnostics, seen)
         else
           if cond = stmt.cond
-            walk_reentrant_expr(fn, cond, var_types, stacks, exited, active_fns, diagnostics, seen)
+            walk_reentrant_expr(fn, cond, var_types, stacks, exited, active_fns, visited_states, diagnostics, seen)
           end
           if expr = stmt.expr
-            walk_reentrant_expr(fn, expr, var_types, stacks, exited, active_fns, diagnostics, seen)
+            walk_reentrant_expr(fn, expr, var_types, stacks, exited, active_fns, visited_states, diagnostics, seen)
           end
-          walk_reentrant_stmts(fn, stmt.body, var_types, stacks, exited, active_fns, diagnostics, seen)
-          walk_reentrant_stmts(fn, stmt.else_body, var_types, stacks, exited, active_fns, diagnostics, seen)
-          walk_reentrant_stmts(fn, stmt.ensure_body, var_types, stacks, exited, active_fns, diagnostics, seen)
+          walk_reentrant_stmts(fn, stmt.body, var_types, stacks, exited, active_fns, visited_states, diagnostics, seen)
+          walk_reentrant_stmts(fn, stmt.else_body, var_types, stacks, exited, active_fns, visited_states, diagnostics, seen)
+          walk_reentrant_stmts(fn, stmt.ensure_body, var_types, stacks, exited, active_fns, visited_states, diagnostics, seen)
         end
       end
     end
@@ -474,14 +576,15 @@ module CrystalVerifier::Analysis
       stacks : Hash(Tuple(String, String), Array(ReentrantFrame)),
       exited : Hash(Tuple(String, String), ExitedReentrant),
       active_fns : Set(String),
+      visited_states : Set(String),
       diagnostics : Array(CIR::Diagnostic),
       seen : Set(Tuple(String, Int32, Int32, String)),
     ) : Nil
       if target = expr.target
-        walk_reentrant_expr(fn, target, var_types, stacks, exited, active_fns, diagnostics, seen)
+        walk_reentrant_expr(fn, target, var_types, stacks, exited, active_fns, visited_states, diagnostics, seen)
       end
       expr.args.each do |arg|
-        walk_reentrant_expr(fn, arg, var_types, stacks, exited, active_fns, diagnostics, seen)
+        walk_reentrant_expr(fn, arg, var_types, stacks, exited, active_fns, visited_states, diagnostics, seen)
       end
 
       if expr.kind == "call"
@@ -492,6 +595,9 @@ module CrystalVerifier::Analysis
         callees = resolve_callees(fn, expr, var_types)
         callees.each do |callee_fn|
           next if active_fns.includes?(callee_fn.id)
+          state_key = reentrant_state_key(callee_fn.id, stacks, exited)
+          next if visited_states.includes?(state_key)
+          visited_states << state_key
 
           active_fns << callee_fn.id
           callee_var_types = collect_fn_var_types(callee_fn)
@@ -502,6 +608,7 @@ module CrystalVerifier::Analysis
             stacks: stacks,
             exited: exited,
             active_fns: active_fns,
+            visited_states: visited_states,
             diagnostics: diagnostics,
             seen: seen,
           )
@@ -510,7 +617,7 @@ module CrystalVerifier::Analysis
       end
 
       if block = expr.inlined_block
-        walk_reentrant_stmts(fn, block, var_types, stacks, exited, active_fns, diagnostics, seen)
+        walk_reentrant_stmts(fn, block, var_types, stacks, exited, active_fns, visited_states, diagnostics, seen)
       end
     end
 

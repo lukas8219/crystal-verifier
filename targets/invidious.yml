@@ -1,0 +1,9 @@
+name: invidious_st_to_mt_corpus
+repo: iv-org/invidious
+url: https://github.com/iv-org/invidious.git
+commit: 1ee5530ccedf75aa52080643df472249d0807105
+entrypoint: src/invidious.cr
+crystal_flags:
+  - skip_videojs_download
+targets: []
+audit_all_classes: false

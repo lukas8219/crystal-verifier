@@ -1,7 +1,8 @@
 require "json"
+require "yaml"
 
 module CrystalVerifier::Frontend
-  # External target manifest (TOML or JSON) allowing verification of repositories
+  # External target manifest (TOML, YAML, or JSON) allowing verification of repositories
   # like LavinMQ without modifying their source files.
   class Manifest
     include JSON::Serializable
@@ -18,6 +19,11 @@ module CrystalVerifier::Frontend
     property slices : Hash(String, Array(String))
     property confined : Hash(String, Array(String)) = {} of String => Array(String)
     property audit_all_classes : Bool
+    property repo : String? = nil
+    property commit : String? = nil
+    property url : String? = nil
+    property local_source : String? = nil
+    property crystal_flags : Array(String) = [] of String
 
     def initialize(
       @name : String = "default",
@@ -32,6 +38,11 @@ module CrystalVerifier::Frontend
       @slices : Hash(String, Array(String)) = {} of String => Array(String),
       @confined : Hash(String, Array(String)) = {} of String => Array(String),
       @audit_all_classes : Bool = false,
+      @repo : String? = nil,
+      @commit : String? = nil,
+      @url : String? = nil,
+      @local_source : String? = nil,
+      @crystal_flags : Array(String) = [] of String,
     )
     end
 
@@ -50,6 +61,11 @@ module CrystalVerifier::Frontend
         slices: {} of String => Array(String),
         confined: @confined.dup,
         audit_all_classes: false,
+        repo: @repo,
+        commit: @commit,
+        url: @url,
+        local_source: @local_source,
+        crystal_flags: @crystal_flags.dup,
       )
     end
 
@@ -57,9 +73,87 @@ module CrystalVerifier::Frontend
       content = File.read(path)
       if path.ends_with?(".json")
         Manifest.from_json(content)
+      elsif path.ends_with?(".yml") || path.ends_with?(".yaml")
+        parse_yaml(content)
       else
         parse_toml(content)
       end
+    end
+
+    def self.parse_yaml(content : String) : Manifest
+      doc = YAML.parse(content)
+      manifest = Manifest.new
+      return manifest unless mapping = doc.as_h?
+
+      if v = mapping["name"]?.try(&.as_s?)
+        manifest.name = v
+      end
+      if v = mapping["repo"]?.try(&.as_s?)
+        manifest.repo = v
+      end
+      if v = mapping["commit"]?.try(&.as_s?)
+        manifest.commit = v
+      end
+      if v = mapping["url"]?.try(&.as_s?)
+        manifest.url = v
+      end
+      if v = mapping["local_source"]?.try(&.as_s?)
+        manifest.local_source = v
+      end
+      if v = mapping["entrypoint"]?.try(&.as_s?)
+        manifest.entrypoint = v
+      end
+      if arr = mapping["targets"]?.try(&.as_a?)
+        manifest.targets = arr.compact_map(&.as_s?)
+      end
+      if arr = mapping["shared_roots"]?.try(&.as_a?)
+        manifest.shared_roots = arr.compact_map(&.as_s?)
+      end
+      if v = mapping["baseline"]?.try(&.as_s?)
+        manifest.baseline = v
+      end
+      if v = mapping["drift_lock"]?.try(&.as_s?)
+        manifest.drift_lock = v
+      end
+      if arr = mapping["immutables"]?.try(&.as_a?)
+        manifest.immutables = arr.compact_map(&.as_s?)
+      end
+      if v = mapping["audit_all_classes"]?.try(&.as_bool?)
+        manifest.audit_all_classes = v
+      end
+      if arr = mapping["crystal_flags"]?.try(&.as_a?)
+        manifest.crystal_flags = arr.compact_map(&.as_s?)
+      end
+      if h = mapping["guarded_by"]?.try(&.as_h?)
+        h.each do |k, val|
+          if (ks = k.as_s?) && (vs = val.as_s?)
+            manifest.guarded_by[ks] = vs
+          end
+        end
+      end
+      if h = mapping["invariants"]?.try(&.as_h?)
+        h.each do |k, val|
+          if (ks = k.as_s?) && (vs = val.as_a?)
+            manifest.invariants[ks] = vs.compact_map(&.as_s?)
+          end
+        end
+      end
+      if h = mapping["slices"]?.try(&.as_h?)
+        h.each do |k, val|
+          if (ks = k.as_s?) && (vs = val.as_a?)
+            manifest.slices[ks] = vs.compact_map(&.as_s?)
+          end
+        end
+      end
+      if h = mapping["confined"]?.try(&.as_h?)
+        h.each do |k, val|
+          if (ks = k.as_s?) && (vs = val.as_a?)
+            manifest.confined[ks] = vs.compact_map(&.as_s?)
+          end
+        end
+      end
+
+      manifest
     end
 
     # Minimal TOML parser supporting sections, string arrays, booleans, and quoted strings.
@@ -84,12 +178,17 @@ module CrystalVerifier::Frontend
         when ""
           case key
           when "name"              then manifest.name = unquote(val)
+          when "repo"              then manifest.repo = unquote(val)
+          when "commit"            then manifest.commit = unquote(val)
+          when "url"               then manifest.url = unquote(val)
+          when "local_source"      then manifest.local_source = unquote(val)
           when "entrypoint"        then manifest.entrypoint = unquote(val)
           when "targets"           then manifest.targets = parse_string_array(val)
           when "shared_roots"      then manifest.shared_roots = parse_string_array(val)
           when "baseline"          then manifest.baseline = unquote(val)
           when "drift_lock"        then manifest.drift_lock = unquote(val)
           when "immutables"        then manifest.immutables = parse_string_array(val)
+          when "crystal_flags"     then manifest.crystal_flags = parse_string_array(val)
           when "audit_all_classes" then manifest.audit_all_classes = (val == "true")
           end
         when "guarded_by"

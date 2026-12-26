@@ -419,7 +419,9 @@ module CrystalVerifier::Analysis
         @outside_spawn_callees[fn.id] ||= Set(String).new
         @spawn_called_in_fn[fn.id] ||= Set(String).new
 
-        if fn.name == "initialize" && !fn.owner.empty?
+        if fn.id == "<main>" || fn.is_main == true
+          seed_fiber_for_fn(fn.id, "main", multi_instance: false)
+        elsif fn.name == "initialize" && !fn.owner.empty?
           seed_fiber_for_fn(fn.id, "init:#{fn.owner}", multi_instance: false)
         elsif shared_root_owner?(fn.owner)
           seed_fiber_for_fn(fn.id, "root:#{fn.owner}", multi_instance: true)
