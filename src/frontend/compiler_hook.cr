@@ -80,6 +80,33 @@ module CrystalVerifier::Frontend
   #
   # Never use top_level_semantic alone (leaves Def#body ASTNode#type? == nil) and never
   # pass an isolated domain file instead of the application root entrypoint.
+  def self.resolve_crystal_path(root_entrypoint : String, crystal_path : String? = nil) : String
+    return crystal_path if crystal_path && !crystal_path.empty?
+    if env_cp = ENV["CRYSTAL_PATH"]?
+      return env_cp unless env_cp.empty?
+    end
+    base = begin
+      io = IO::Memory.new
+      st = Process.run("crystal", ["env", "CRYSTAL_PATH"], output: io, error: Process::Redirect::Close)
+      st.success? ? io.to_s.strip : "/usr/share/crystal/src"
+    rescue
+      "/usr/share/crystal/src"
+    end
+    base = "/usr/share/crystal/src" if base.empty?
+
+    dir = File.dirname(File.expand_path(root_entrypoint))
+    4.times do
+      lib_dir = File.join(dir, "lib")
+      if Dir.exists?(lib_dir) && !base.split(':').includes?(lib_dir)
+        return "#{lib_dir}:#{base}"
+      end
+      parent = File.dirname(dir)
+      break if parent == dir
+      dir = parent
+    end
+    base
+  end
+
   def self.analyze_closed_world(
     root_entrypoint : String,
     crystal_path : String? = nil,
@@ -87,7 +114,7 @@ module CrystalVerifier::Frontend
   ) : AnalysisResult
     abs_entry = File.expand_path(root_entrypoint)
     prev_crystal_path = ENV["CRYSTAL_PATH"]?
-    resolved_path = crystal_path || prev_crystal_path || "/usr/share/crystal/src"
+    resolved_path = resolve_crystal_path(abs_entry, crystal_path)
     begin
       ENV["CRYSTAL_PATH"] = resolved_path
 

@@ -17,10 +17,13 @@ module CrystalVerifier::Frontend
       @visited_types = Set(String).new
       @types = {} of String => CIR::TypeDef
       @functions = {} of String => CIR::Function
+      @instantiated_by_loc = {} of Tuple(String, Int32, Int32, String) => Array(Crystal::Def)
     end
 
     def dump : CIR::Module
+      build_instantiated_def_index
       collect_types(@analysis.program)
+      collect_top_level_defs(@analysis.program)
 
       sorted_types = @types.values.sort_by(&.name)
       sorted_funcs = @functions.values.sort_by(&.id)
@@ -37,6 +40,40 @@ module CrystalVerifier::Frontend
         crystal_version: Crystal::VERSION,
         endianness: "little",
       )
+    end
+
+    private def build_instantiated_def_index : Nil
+      collector = InstantiatedDefCollector.new
+      @analysis.node.accept(collector)
+      collector.defs_by_name.each do |dname, list|
+        list.each do |td|
+          loc = td.location
+          next unless loc
+          file = loc.filename.as?(String)
+          next unless file
+          next if file.starts_with?("/usr/share/crystal/")
+          key = {file, loc.line_number, loc.column_number, dname}
+          (@instantiated_by_loc[key] ||= [] of Crystal::Def) << td
+        end
+      end
+    end
+
+    private def resolve_typed_def(d : Crystal::Def) : Crystal::Def
+      if d.body.type?
+        return d
+      end
+      if loc = d.location
+        if file = loc.filename.as?(String)
+          key = {file, loc.line_number, loc.column_number, d.name}
+          if matches = @instantiated_by_loc[key]?
+            if typed = matches.find { |m| m.body.type? }
+              return typed
+            end
+            return matches.first unless matches.empty?
+          end
+        end
+      end
+      d
     end
 
     private def collect_types(container : Crystal::Type) : Nil
@@ -56,6 +93,27 @@ module CrystalVerifier::Frontend
         end
 
         collect_types(type)
+      end
+    end
+
+    private def collect_top_level_defs(program : Crystal::Type) : Nil
+      defs = program.defs
+      return unless defs
+      entry_dir = File.dirname(@analysis.entrypoint)
+      defs.keys.sort.each do |def_name|
+        defs[def_name].each_with_index do |dwm, idx|
+          d = resolve_typed_def(dwm.def)
+          file = d.location.try { |l| l.filename.as?(String) }
+          next unless file
+          next if file.starts_with?("/usr/share/crystal/") || file.includes?("/lib/")
+          next unless file == @analysis.entrypoint || file.starts_with?(entry_dir + "/")
+          if m = @manifest
+            if !m.targets.empty? && !m.audit_all_classes
+              next unless m.matches_target?("Program", d.name)
+            end
+          end
+          extract_def("Program", d, idx)
+        end
       end
     end
 
@@ -156,7 +214,7 @@ module CrystalVerifier::Frontend
       if defs = type.defs
         defs.keys.sort.each do |def_name|
           defs[def_name].each_with_index do |dwm, idx|
-            d = dwm.def
+            d = resolve_typed_def(dwm.def)
             next unless selected_def?(full_name, d)
             extract_def(full_name, d, idx)
           end
@@ -168,7 +226,7 @@ module CrystalVerifier::Frontend
         if mdefs = meta.defs
           mdefs.keys.sort.each do |def_name|
             mdefs[def_name].each_with_index do |dwm, idx|
-              d = dwm.def
+              d = resolve_typed_def(dwm.def)
               next unless selected_def?("#{full_name}.class", d) || selected_def?(full_name, d)
               extract_def(full_name, d, idx, is_class_method: true)
             end
@@ -271,6 +329,9 @@ module CrystalVerifier::Frontend
       span = span_from_node(d)
       fn_hash = Digest::SHA256.hexdigest("#{id}|#{ret_type}|#{params.map(&.type_name).join(",")}|#{d.body}")
 
+      requires = extract_def_annotations(d, "Requires")
+      ensures = extract_def_annotations(d, "Ensures")
+
       @functions[id] = CIR::Function.new(
         id: id,
         owner: owner,
@@ -278,12 +339,28 @@ module CrystalVerifier::Frontend
         params: params,
         return_type: ret_type,
         effects: effect_list,
+        requires: requires,
+        ensures: ensures,
         guarded_locks: guarded_locks.to_a.sort,
         calls: calls.to_a.sort,
         body: body_stmts,
         span: span,
         drift_hash: fn_hash,
       )
+    end
+
+    private def extract_def_annotations(d : Crystal::Def, ann_name : String) : Array(String)
+      result = [] of String
+      return result unless d.responds_to?(:all_annotations)
+      anns = d.all_annotations
+      return result unless anns
+      anns.each do |ann|
+        next unless (ann.type?.try(&.to_s) || ann.path.to_s) == ann_name
+        ann.args.each { |a| result << a.to_s.strip('"') }
+      end
+      result
+    rescue
+      result || [] of String
     end
 
     private def lower_node_to_stmts(
@@ -302,8 +379,10 @@ module CrystalVerifier::Frontend
         end
       when Crystal::Assign
         rhs = lower_expr(node.value, effects, calls, guarded_locks)
+        is_ivar = node.target.is_a?(Crystal::InstanceVar)
+        effects << CIR::Effect::LocalMut if is_ivar
         stmts << CIR::Stmt.new(
-          kind: "assign",
+          kind: is_ivar ? "ivar_assign" : "assign",
           target: node.target.to_s,
           expr: rhs,
           span: span_from_node(node),
@@ -319,6 +398,14 @@ module CrystalVerifier::Frontend
         )
       when Crystal::If
         cond = lower_expr(node.cond, effects, calls, guarded_locks)
+        if node.type?.try(&.to_s) == "Bool"
+          then_e = lower_expr(node.then, effects, calls, guarded_locks)
+          else_e = lower_expr(node.else, effects, calls, guarded_locks)
+          if recovered = recover_bool_op(cond, then_e, else_e, span_from_node(node))
+            stmts << CIR::Stmt.new(kind: "expr", expr: recovered, span: span_from_node(node))
+            return stmts
+          end
+        end
         then_body = lower_node_to_stmts(node.then, effects, calls, guarded_locks)
         else_body = lower_node_to_stmts(node.else, effects, calls, guarded_locks)
         stmts << CIR::Stmt.new(
@@ -565,10 +652,35 @@ module CrystalVerifier::Frontend
         CIR::Expr.new(kind: "lit_nil", type_name: "Nil", span: span)
       when Crystal::SymbolLiteral
         CIR::Expr.new(kind: "lit_symbol", type_name: "Symbol", value: JSON::Any.new(node.value), span: span)
+      when Crystal::Path
+        if resolved = resolve_int_constant(node, tname)
+          CIR::Expr.new(kind: "lit_int", type_name: resolved[0], value: JSON::Any.new(resolved[1]), span: span)
+        else
+          CIR::Expr.new(kind: "path", type_name: tname, name: node.to_s, span: span)
+        end
+      when Crystal::RangeLiteral
+        from_expr = lower_expr(node.from, effects, calls, guarded_locks)
+        to_expr = lower_expr(node.to, effects, calls, guarded_locks)
+        CIR::Expr.new(
+          kind: "range",
+          type_name: tname,
+          value: JSON::Any.new(node.exclusive?),
+          args: [from_expr, to_expr],
+          span: span,
+        )
       when Crystal::Var
         CIR::Expr.new(kind: "var", type_name: tname, name: node.name, span: span)
       when Crystal::InstanceVar
         CIR::Expr.new(kind: "ivar", type_name: tname, name: node.name, span: span)
+      when Crystal::Assign
+        val_expr = lower_expr(node.value, effects, calls, guarded_locks)
+        CIR::Expr.new(
+          kind: "assign_expr",
+          type_name: tname,
+          name: node.target.to_s,
+          args: [val_expr],
+          span: span,
+        )
       when Crystal::IsA
         CIR::Expr.new(
           kind: "prim",
@@ -636,6 +748,11 @@ module CrystalVerifier::Frontend
         cond_expr = lower_expr(node.cond, effects, calls, guarded_locks)
         then_expr = lower_expr(node.then, effects, calls, guarded_locks)
         else_expr = lower_expr(node.else, effects, calls, guarded_locks)
+        if tname == "Bool"
+          if recovered = recover_bool_op(cond_expr, then_expr, else_expr, span)
+            return recovered
+          end
+        end
         CIR::Expr.new(
           kind: "if",
           type_name: tname,
@@ -819,6 +936,7 @@ module CrystalVerifier::Frontend
         CIR::PrimOp::AddChecked,
         CIR::PrimOp::SubChecked,
         CIR::PrimOp::MulChecked,
+        CIR::PrimOp::NegChecked,
         CIR::PrimOp::FloorDiv,
         CIR::PrimOp::FloorMod,
         CIR::PrimOp::TruncDiv,
@@ -831,44 +949,165 @@ module CrystalVerifier::Frontend
       )
     end
 
+    INT_TYPE_NAMES = Set{
+      "Int8", "Int16", "Int32", "Int64", "Int128",
+      "UInt8", "UInt16", "UInt32", "UInt64", "UInt128",
+    }
+
+    SIGNED_INT_TYPE_NAMES = Set{
+      "Int8", "Int16", "Int32", "Int64", "Int128",
+    }
+
+    INT_CONSTANTS = {
+      "Int8::MIN"    => {"Int8", "-128"},
+      "Int8::MAX"    => {"Int8", "127"},
+      "Int16::MIN"   => {"Int16", "-32768"},
+      "Int16::MAX"   => {"Int16", "32767"},
+      "Int32::MIN"   => {"Int32", "-2147483648"},
+      "Int32::MAX"   => {"Int32", "2147483647"},
+      "Int64::MIN"   => {"Int64", "-9223372036854775808"},
+      "Int64::MAX"   => {"Int64", "9223372036854775807"},
+      "Int128::MIN"  => {"Int128", "-170141183460469231731687303715884105728"},
+      "Int128::MAX"  => {"Int128", "170141183460469231731687303715884105727"},
+      "UInt8::MIN"   => {"UInt8", "0"},
+      "UInt8::MAX"   => {"UInt8", "255"},
+      "UInt16::MIN"  => {"UInt16", "0"},
+      "UInt16::MAX"  => {"UInt16", "65535"},
+      "UInt32::MIN"  => {"UInt32", "0"},
+      "UInt32::MAX"  => {"UInt32", "4294967295"},
+      "UInt64::MIN"  => {"UInt64", "0"},
+      "UInt64::MAX"  => {"UInt64", "18446744073709551615"},
+      "UInt128::MIN" => {"UInt128", "0"},
+      "UInt128::MAX" => {"UInt128", "340282366920938463463374607431768211455"},
+    }
+
+    private def int_type_name?(tname : String?) : Bool
+      return false unless t = tname
+      INT_TYPE_NAMES.includes?(t)
+    end
+
+    private def signed_int_type_name?(tname : String?) : Bool
+      return false unless t = tname
+      SIGNED_INT_TYPE_NAMES.includes?(t)
+    end
+
+    private def resolve_int_constant(node : Crystal::Path, tname : String) : Tuple(String, String)?
+      raw = node.to_s.lstrip("::")
+      if info = INT_CONSTANTS[raw]?
+        return info
+      end
+      if cnst = node.target_const
+        val_node = cnst.value
+        case val_node
+        when Crystal::NumberLiteral
+          unless val_node.kind.to_s.starts_with?('f')
+            resolved_t = int_type_name?(tname) ? tname : (val_node.type?.try(&.to_s) || "Int32")
+            return {resolved_t, val_node.value} if int_type_name?(resolved_t)
+          end
+        when Crystal::Call
+          if val_node.name == "-" && val_node.args.empty?
+            if inner = val_node.obj.as?(Crystal::NumberLiteral)
+              unless inner.kind.to_s.starts_with?('f')
+                resolved_t = int_type_name?(tname) ? tname : (val_node.type?.try(&.to_s) || "Int32")
+                return {resolved_t, "-#{inner.value}"} if int_type_name?(resolved_t)
+              end
+            end
+          end
+        end
+      end
+      nil
+    end
+
     private def classify_prim_op(call : Crystal::Call) : CIR::PrimOp?
+      obj_t = call.obj.try(&.type?.try(&.to_s))
+      res_t = call.type?.try(&.to_s)
+      is_int_arith = int_type_name?(obj_t) && int_type_name?(res_t)
+
       case call.name
-      when "not_nil!"  then CIR::PrimOp::NotNilChecked
-      when "+"         then CIR::PrimOp::AddChecked
-      when "-"         then CIR::PrimOp::SubChecked
-      when "*"         then CIR::PrimOp::MulChecked
-      when "&+"        then CIR::PrimOp::AddWrap
-      when "&-"        then CIR::PrimOp::SubWrap
-      when "&*"        then CIR::PrimOp::MulWrap
-      when "//"        then CIR::PrimOp::FloorDiv
-      when "%"         then CIR::PrimOp::FloorMod
-      when "tdiv"      then CIR::PrimOp::TruncDiv
-      when "remainder" then CIR::PrimOp::TruncMod
-      when "/"         then CIR::PrimOp::FloatDiv
-      when "<<"        then CIR::PrimOp::CrystalShl
-      when ">>"        then CIR::PrimOp::CrystalShr
-      when "<=>"       then CIR::PrimOp::RawSpaceship
-      when "=="        then CIR::PrimOp::Eq
-      when "!="        then CIR::PrimOp::Neq
-      when "<"         then CIR::PrimOp::Lt
-      when "<="        then CIR::PrimOp::Lte
-      when ">"         then CIR::PrimOp::Gt
-      when ">="        then CIR::PrimOp::Gte
-      when "&"         then CIR::PrimOp::BitAnd
-      when "|"         then CIR::PrimOp::BitOr
-      when "^"         then CIR::PrimOp::BitXor
-      when "~"         then CIR::PrimOp::BitNot
-      when "to_i8", "to_i16", "to_i32", "to_i64", "to_u8", "to_u16", "to_u32", "to_u64"
-        CIR::PrimOp::IntCastChecked
+      when "not_nil!" then CIR::PrimOp::NotNilChecked
+      when "+"
+        is_int_arith ? CIR::PrimOp::AddChecked : nil
+      when "-"
+        if call.args.empty? && signed_int_type_name?(obj_t) && int_type_name?(res_t)
+          CIR::PrimOp::NegChecked
+        elsif is_int_arith
+          CIR::PrimOp::SubChecked
+        else
+          nil
+        end
+      when "*"
+        is_int_arith ? CIR::PrimOp::MulChecked : nil
+      when "&+"
+        is_int_arith ? CIR::PrimOp::AddWrap : nil
+      when "&-"
+        is_int_arith ? CIR::PrimOp::SubWrap : nil
+      when "&*"
+        is_int_arith ? CIR::PrimOp::MulWrap : nil
+      when "//"
+        is_int_arith ? CIR::PrimOp::FloorDiv : nil
+      when "%"
+        is_int_arith ? CIR::PrimOp::FloorMod : nil
+      when "tdiv"
+        is_int_arith ? CIR::PrimOp::TruncDiv : nil
+      when "remainder"
+        is_int_arith ? CIR::PrimOp::TruncMod : nil
+      when "/"
+        (obj_t.in?("Float32", "Float64") || res_t.in?("Float32", "Float64")) ? CIR::PrimOp::FloatDiv : nil
+      when "<<"
+        is_int_arith ? CIR::PrimOp::CrystalShl : nil
+      when ">>"
+        is_int_arith ? CIR::PrimOp::CrystalShr : nil
+      when "<=>" then CIR::PrimOp::RawSpaceship
+      when "=="  then CIR::PrimOp::Eq
+      when "==="
+        (int_type_name?(obj_t) || obj_t.in?("Bool", "Symbol", "String", "Char", "Nil")) ? CIR::PrimOp::Eq : nil
+      when "!=" then CIR::PrimOp::Neq
+      when "<"  then CIR::PrimOp::Lt
+      when "<=" then CIR::PrimOp::Lte
+      when ">"  then CIR::PrimOp::Gt
+      when ">=" then CIR::PrimOp::Gte
+      when "&"  then is_int_arith ? CIR::PrimOp::BitAnd : nil
+      when "|"  then is_int_arith ? CIR::PrimOp::BitOr : nil
+      when "^"  then is_int_arith ? CIR::PrimOp::BitXor : nil
+      when "~"  then is_int_arith ? CIR::PrimOp::BitNot : nil
+      when "to_i8", "to_i16", "to_i32", "to_i64", "to_i128",
+           "to_u8", "to_u16", "to_u32", "to_u64", "to_u128",
+           "to_i", "to_u"
+        (int_type_name?(obj_t) && int_type_name?(res_t)) ? CIR::PrimOp::IntCastChecked : nil
       when "[]"
-        obj_t = call.obj.try(&.type?.try(&.to_s)) || ""
-        if obj_t.starts_with?("Slice(") || obj_t.starts_with?("StaticArray(") || obj_t == "Bytes"
+        ot = obj_t || ""
+        if ot.starts_with?("Slice(") || ot.starts_with?("StaticArray(") || ot == "Bytes"
           CIR::PrimOp::SliceIndexChecked
-        elsif obj_t.starts_with?("Array(") || obj_t.starts_with?("Deque(")
+        elsif ot.starts_with?("Array(") || ot.starts_with?("Deque(")
           CIR::PrimOp::ArrayIndexSignedChecked
         else
           nil
         end
+      else
+        nil
+      end
+    end
+
+    private def recover_bool_op(cond_expr : CIR::Expr, then_expr : CIR::Expr, else_expr : CIR::Expr, span : CIR::Span) : CIR::Expr?
+      cond_var = (cond_expr.kind == "assign_expr" || cond_expr.kind == "var") ? cond_expr.name : nil
+      inner_c = (cond_expr.kind == "assign_expr" && cond_expr.args[0]?) ? cond_expr.args[0] : cond_expr
+      is_or = (cond_var && then_expr.kind == "var" && then_expr.name == cond_var) ||
+              (then_expr.kind == "lit_bool" && then_expr.value.try(&.as_bool?) == true)
+      is_and = (cond_var && else_expr.kind == "var" && else_expr.name == cond_var) ||
+               (else_expr.kind == "lit_bool" && else_expr.value.try(&.as_bool?) == false)
+      is_neg_and = (then_expr.kind == "lit_bool" && then_expr.value.try(&.as_bool?) == false)
+      is_neg_or = (else_expr.kind == "lit_bool" && else_expr.value.try(&.as_bool?) == true)
+
+      if is_or
+        CIR::Expr.new(kind: "prim", type_name: "Bool", op: CIR::PrimOp::BoolOr, name: "||", args: [inner_c, else_expr], span: span)
+      elsif is_and
+        CIR::Expr.new(kind: "prim", type_name: "Bool", op: CIR::PrimOp::BoolAnd, name: "&&", args: [inner_c, then_expr], span: span)
+      elsif is_neg_and
+        not_c = CIR::Expr.new(kind: "prim", type_name: "Bool", op: CIR::PrimOp::BoolNot, name: "!", args: [inner_c], span: inner_c.span)
+        CIR::Expr.new(kind: "prim", type_name: "Bool", op: CIR::PrimOp::BoolAnd, name: "&&", args: [not_c, else_expr], span: span)
+      elsif is_neg_or
+        not_c = CIR::Expr.new(kind: "prim", type_name: "Bool", op: CIR::PrimOp::BoolNot, name: "!", args: [inner_c], span: inner_c.span)
+        CIR::Expr.new(kind: "prim", type_name: "Bool", op: CIR::PrimOp::BoolOr, name: "||", args: [not_c, then_expr], span: span)
       else
         nil
       end

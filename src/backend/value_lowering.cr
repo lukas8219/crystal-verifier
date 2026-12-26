@@ -5,14 +5,16 @@ module CrystalVerifier::Backend
   # Never emits automatic LinearOrder / LawfulEqOrd instances for `include Comparable`.
   module ValueLowering
     INT_WIDTHS = {
-      "Int8"   => {8, true},
-      "Int16"  => {16, true},
-      "Int32"  => {32, true},
-      "Int64"  => {64, true},
-      "UInt8"  => {8, false},
-      "UInt16" => {16, false},
-      "UInt32" => {32, false},
-      "UInt64" => {64, false},
+      "Int8"    => {8, true},
+      "Int16"   => {16, true},
+      "Int32"   => {32, true},
+      "Int64"   => {64, true},
+      "Int128"  => {128, true},
+      "UInt8"   => {8, false},
+      "UInt16"  => {16, false},
+      "UInt32"  => {32, false},
+      "UInt64"  => {64, false},
+      "UInt128" => {128, false},
     }
 
     def self.lower_type(crystal_type : String) : String

@@ -19,6 +19,7 @@ module CIR
     AddChecked
     SubChecked
     MulChecked
+    NegChecked
     AddWrap
     SubWrap
     MulWrap

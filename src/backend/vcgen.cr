@@ -1,18 +1,21 @@
 require "json"
 require "../cir"
 require "./value_lowering"
+require "./path_env"
+require "./counterexample_decoder"
 
 module CrystalVerifier::Backend
-  # Automated spec-free verification condition generator for CIR modules.
-  # Emits individual panic-freedom obligations for checked arithmetic,
-  # division/modulo, slice/array indexing, checked casts, not-nil assertions,
-  # and checked union downcasts, and parses `lake env lean` failures into
-  # JSON-serializable GapReport entries with `bv_decide` counterexamples.
+  # Path-sensitive verification condition generator for CIR modules.
+  # Propagates dominant branch guards, early-exit returns/raises, short-circuit
+  # boolean operators, assignments (`clamp`, `min`, `max`, `.size`, aliases),
+  # and contracts (`@[Requires]`, `@[Invariant]`) into Lean 4 theorems, then
+  # decodes `bv_decide` counterexamples back into Crystal literals.
   module VCGen
     TARGET_OPS = Set{
       CIR::PrimOp::AddChecked,
       CIR::PrimOp::SubChecked,
       CIR::PrimOp::MulChecked,
+      CIR::PrimOp::NegChecked,
       CIR::PrimOp::FloorDiv,
       CIR::PrimOp::FloorMod,
       CIR::PrimOp::TruncDiv,
@@ -32,6 +35,11 @@ module CrystalVerifier::Backend
       property op : CIR::PrimOp
       property span : CIR::Span
       property lean_theorem : String
+      property active_guards : Array(String) = [] of String
+      property param_types : Hash(String, Tuple(String, String)) = {} of String => Tuple(String, String)
+      property vc_signature : String = ""
+      property tier : String = "B_internal"
+      property priority_hint : String = "P3-P4"
 
       def initialize(
         @id : String,
@@ -39,6 +47,11 @@ module CrystalVerifier::Backend
         @op : CIR::PrimOp,
         @span : CIR::Span,
         @lean_theorem : String,
+        @active_guards : Array(String) = [] of String,
+        @param_types : Hash(String, Tuple(String, String)) = {} of String => Tuple(String, String),
+        @vc_signature : String = "",
+        @tier : String = "B_internal",
+        @priority_hint : String = "P3-P4",
       )
       end
     end
@@ -57,6 +70,13 @@ module CrystalVerifier::Backend
       property lean_column : Int32
       property counterexample : String?
       property message : String
+      property active_guards : Array(String) = [] of String
+      property decoded_counterexample : Array(DecodedBinding) = [] of DecodedBinding
+      property snippet : String? = nil
+      property hint : String? = nil
+      property tier : String = "B_internal"
+      property priority_hint : String = "P3-P4"
+      property vc_signature : String = ""
 
       def initialize(
         @vc_id : String,
@@ -70,6 +90,13 @@ module CrystalVerifier::Backend
         @lean_column : Int32,
         @message : String,
         @counterexample : String? = nil,
+        @active_guards : Array(String) = [] of String,
+        @decoded_counterexample : Array(DecodedBinding) = [] of DecodedBinding,
+        @snippet : String? = nil,
+        @hint : String? = nil,
+        @tier : String = "B_internal",
+        @priority_hint : String = "P3-P4",
+        @vc_signature : String = "",
       )
       end
 
@@ -101,19 +128,43 @@ module CrystalVerifier::Backend
       end
     end
 
-    def self.generate(mod : CIR::Module) : Array(VCObligation)
+    def self.generate(
+      mod : CIR::Module,
+      extra_facts_by_fn : Hash(String, Array(PathFact))? = nil,
+    ) : Array(VCObligation)
       obligations = [] of VCObligation
+      types_by_name = {} of String => CIR::TypeDef
+      mod.types.each { |td| types_by_name[td.name] = td }
+
       mod.functions.each do |fn|
-        obligations.concat(generate_for_function(fn))
+        extra = extra_facts_by_fn.try(&.[fn.id]?)
+        owner_td = types_by_name[fn.owner]?
+        obligations.concat(generate_for_function(fn, owner_td, extra))
       end
       obligations
     end
 
-    def self.generate_for_function(fn : CIR::Function) : Array(VCObligation)
+    def self.generate_for_function(
+      fn : CIR::Function,
+      owner_type : CIR::TypeDef? = nil,
+      extra_facts : Array(PathFact)? = nil,
+    ) : Array(VCObligation)
       obligations = [] of VCObligation
       counter = 0
+      env = PathEnv.new
+      fn.params.each do |p|
+        env.register_var(p.name, p.type_name)
+      end
+      if owner = owner_type
+        owner.fields.each do |f|
+          env.register_var("@#{f.name.lstrip('@')}", f.type_name)
+        end
+      end
+      extra_facts.try(&.each { |f| env.add_fact(f.lean_prop, f.crystal_text, f.vars_used, f.span) })
+
+      next_idx = -> { counter += 1; counter - 1 }
       fn.body.each do |stmt|
-        collect_from_stmt(fn, stmt, obligations) { counter += 1; counter - 1 }
+        env = collect_from_stmt(fn, stmt, env, obligations, next_idx)
       end
       obligations
     end
@@ -121,32 +172,137 @@ module CrystalVerifier::Backend
     private def self.collect_from_stmt(
       fn : CIR::Function,
       stmt : CIR::Stmt,
+      env : PathEnv,
       obligations : Array(VCObligation),
-      &next_idx : -> Int32
-    ) : Nil
-      if cond = stmt.cond
-        collect_from_expr(fn, cond, obligations, &next_idx)
+      next_idx : -> Int32,
+    ) : PathEnv
+      case stmt.kind
+      when "assign", "ivar_assign"
+        if expr = stmt.expr
+          collect_from_expr(fn, expr, env, obligations, next_idx)
+        end
+        if target = stmt.target
+          return env.assign(target, stmt.expr)
+        end
+        env
+      when "if"
+        if cond = stmt.cond
+          collect_from_expr(fn, cond, env, obligations, next_idx)
+        end
+        then_env = env.assume(stmt.cond, negated: false)
+        else_env = env.assume(stmt.cond, negated: true)
+
+        stmt.body.each do |s|
+          then_env = collect_from_stmt(fn, s, then_env, obligations, next_idx)
+        end
+        stmt.else_body.each do |s|
+          else_env = collect_from_stmt(fn, s, else_env, obligations, next_idx)
+        end
+
+        then_term = PathEnv.always_terminates?(stmt.body)
+        else_term = PathEnv.always_terminates?(stmt.else_body)
+
+        if then_term && !else_term
+          return env.assume(stmt.cond, negated: true) if stmt.else_body.empty?
+          else_env
+        elsif else_term && !then_term
+          return env.assume(stmt.cond, negated: false)
+        elsif then_term && else_term
+          env
+        else
+          mutated = PathEnv.collect_assigned_vars(stmt.body)
+          PathEnv.collect_assigned_vars(stmt.else_body, mutated)
+          env.havoc(mutated)
+        end
+      when "while"
+        mutated = PathEnv.collect_assigned_vars(stmt.body)
+        loop_env = env.havoc(mutated)
+        if cond = stmt.cond
+          collect_from_expr(fn, cond, loop_env, obligations, next_idx)
+        end
+        body_env = loop_env.assume(stmt.cond, negated: false)
+        stmt.body.each do |s|
+          body_env = collect_from_stmt(fn, s, body_env, obligations, next_idx)
+        end
+        loop_env
+      when "sync", "spawn"
+        cur = env
+        stmt.body.each do |s|
+          cur = collect_from_stmt(fn, s, cur, obligations, next_idx)
+        end
+        cur
+      when "try_ensure"
+        cur = env
+        stmt.body.each do |s|
+          cur = collect_from_stmt(fn, s, cur, obligations, next_idx)
+        end
+        mutated = PathEnv.collect_assigned_vars(stmt.body)
+        PathEnv.collect_assigned_vars(stmt.else_body, mutated)
+        handler_env = env.havoc(mutated)
+        stmt.else_body.each do |s|
+          handler_env = collect_from_stmt(fn, s, handler_env, obligations, next_idx)
+        end
+        ensure_env = handler_env.dup
+        stmt.ensure_body.each do |s|
+          ensure_env = collect_from_stmt(fn, s, ensure_env, obligations, next_idx)
+        end
+        ensure_env
+      else
+        if cond = stmt.cond
+          collect_from_expr(fn, cond, env, obligations, next_idx)
+        end
+        if expr = stmt.expr
+          collect_from_expr(fn, expr, env, obligations, next_idx)
+        end
+        cur = env
+        stmt.body.each { |s| cur = collect_from_stmt(fn, s, cur, obligations, next_idx) }
+        stmt.else_body.each { |s| cur = collect_from_stmt(fn, s, cur, obligations, next_idx) }
+        stmt.ensure_body.each { |s| cur = collect_from_stmt(fn, s, cur, obligations, next_idx) }
+        cur
       end
-      if expr = stmt.expr
-        collect_from_expr(fn, expr, obligations, &next_idx)
-      end
-      stmt.body.each { |s| collect_from_stmt(fn, s, obligations, &next_idx) }
-      stmt.else_body.each { |s| collect_from_stmt(fn, s, obligations, &next_idx) }
-      stmt.ensure_body.each { |s| collect_from_stmt(fn, s, obligations, &next_idx) }
     end
 
     private def self.collect_from_expr(
       fn : CIR::Function,
       expr : CIR::Expr,
+      env : PathEnv,
       obligations : Array(VCObligation),
-      &next_idx : -> Int32
+      next_idx : -> Int32,
     ) : Nil
-      if target = expr.target
-        collect_from_expr(fn, target, obligations, &next_idx)
+      # Short-circuit boolean operators propagate left condition into right operand.
+      if expr.kind == "prim" && expr.op == CIR::PrimOp::BoolAnd && expr.args.size == 2
+        collect_from_expr(fn, expr.args[0], env, obligations, next_idx)
+        right_env = env.assume(expr.args[0], negated: false)
+        collect_from_expr(fn, expr.args[1], right_env, obligations, next_idx)
+        return
+      elsif expr.kind == "prim" && expr.op == CIR::PrimOp::BoolOr && expr.args.size == 2
+        collect_from_expr(fn, expr.args[0], env, obligations, next_idx)
+        right_env = env.assume(expr.args[0], negated: true)
+        collect_from_expr(fn, expr.args[1], right_env, obligations, next_idx)
+        return
       end
-      expr.args.each { |arg| collect_from_expr(fn, arg, obligations, &next_idx) }
+
+      # Ternary / expression-level if propagates condition into each branch.
+      if expr.kind == "if"
+        if cond = expr.target
+          collect_from_expr(fn, cond, env, obligations, next_idx)
+        end
+        if then_expr = expr.args[0]?
+          collect_from_expr(fn, then_expr, env.assume(expr.target, negated: false), obligations, next_idx)
+        end
+        if else_expr = expr.args[1]?
+          collect_from_expr(fn, else_expr, env.assume(expr.target, negated: true), obligations, next_idx)
+        end
+        return
+      end
+
+      if target = expr.target
+        collect_from_expr(fn, target, env, obligations, next_idx)
+      end
+      expr.args.each { |arg| collect_from_expr(fn, arg, env, obligations, next_idx) }
       if block = expr.inlined_block
-        block.each { |s| collect_from_stmt(fn, s, obligations, &next_idx) }
+        cur = env
+        block.each { |s| cur = collect_from_stmt(fn, s, cur, obligations, next_idx) }
       end
 
       if expr.kind == "prim"
@@ -154,13 +310,16 @@ module CrystalVerifier::Backend
           if TARGET_OPS.includes?(op)
             idx = next_idx.call
             vc_id = build_vc_id(fn.id, idx, op)
-            theorem = build_theorem(vc_id, fn, expr, op)
+            theorem, active_guards, param_types, vc_sig = build_theorem(vc_id, fn, expr, op, env)
             obligations << VCObligation.new(
               id: vc_id,
               fn_id: fn.id,
               op: op,
               span: expr.span,
               lean_theorem: theorem,
+              active_guards: active_guards,
+              param_types: param_types,
+              vc_signature: vc_sig,
             )
           end
         end
@@ -180,64 +339,13 @@ module CrystalVerifier::Backend
     end
 
     private def self.bv_int_min_hex(width : Int32) : String
-      hex = (1_u128 << (width - 1)).to_s(16)
-      "0x#{hex}##{width}"
-    end
-
-    private def self.bv_int_max_hex(width : Int32) : String
-      hex = ((1_u128 << (width - 1)) - 1).to_s(16)
+      hex = (BigInt.new(1) << (width - 1)).to_s(16)
       "0x#{hex}##{width}"
     end
 
     private def self.bv_all_ones_hex(width : Int32) : String
-      mask = width >= 128 ? UInt128::MAX : ((1_u128 << width) - 1)
+      mask = (BigInt.new(1) << width) - 1
       "0x#{mask.to_s(16)}##{width}"
-    end
-
-    private def self.bv_operand(
-      expr : CIR::Expr?,
-      fallback_name : String,
-      width : Int32,
-      params : Array(String),
-      seen_params : Set(String),
-    ) : String
-      if e = expr
-        case e.kind
-        when "lit_int"
-          if raw = e.value
-            val = raw.as_i64? || raw.to_s.to_i64?
-            if val
-              if val >= 0
-                return "#{val}##{width}"
-              else
-                return "(BitVec.ofInt #{width} (#{val}))"
-              end
-            end
-          end
-        when "var", "ivar"
-          if raw_name = e.name
-            ident = sanitize_lean_var(raw_name.lstrip('@'), fallback_name)
-            unless seen_params.includes?(ident)
-              seen_params << ident
-              params << "(#{ident} : BitVec #{width})"
-            end
-            return ident
-          end
-        end
-      end
-
-      unless seen_params.includes?(fallback_name)
-        seen_params << fallback_name
-        params << "(#{fallback_name} : BitVec #{width})"
-      end
-      fallback_name
-    end
-
-    private def self.sanitize_lean_var(name : String, fallback : String) : String
-      clean = ValueLowering.sanitize_ident(name)
-      return fallback if clean.empty?
-      return "v_#{clean}" if clean[0].ascii_number?
-      clean
     end
 
     private def self.build_theorem(
@@ -245,18 +353,20 @@ module CrystalVerifier::Backend
       fn : CIR::Function,
       expr : CIR::Expr,
       op : CIR::PrimOp,
-    ) : String
+      env : PathEnv,
+    ) : Tuple(String, Array(String), Hash(String, Tuple(String, String)), String)
       width, signed = int_width_and_signed(expr.type_name)
-      params = [] of String
-      seen = Set(String).new
+      used_vars = Set(String).new
+      param_map = {} of String => Tuple(String, String)
+      extra_params = [] of String
 
       header = "-- Source: #{expr.span} (#{fn.id} : #{op})"
       prop = case op
              when CIR::PrimOp::AddChecked
                lhs_expr = expr.target || expr.args[0]?
                rhs_expr = expr.target ? expr.args[0]? : expr.args[1]?
-               a = bv_operand(lhs_expr, "a", width, params, seen)
-               b = bv_operand(rhs_expr, "b", width, params, seen)
+               a = env.operand_to_lean(lhs_expr, "a", width, signed, used_vars, param_map)
+               b = env.operand_to_lean(rhs_expr, "b", width, signed, used_vars, param_map)
                if signed
                  "¬ ((#{a}).msb = (#{b}).msb ∧ (#{a} + #{b}).msb ≠ (#{a}).msb)"
                else
@@ -265,8 +375,8 @@ module CrystalVerifier::Backend
              when CIR::PrimOp::SubChecked
                lhs_expr = expr.target || expr.args[0]?
                rhs_expr = expr.target ? expr.args[0]? : expr.args[1]?
-               a = bv_operand(lhs_expr, "a", width, params, seen)
-               b = bv_operand(rhs_expr, "b", width, params, seen)
+               a = env.operand_to_lean(lhs_expr, "a", width, signed, used_vars, param_map)
+               b = env.operand_to_lean(rhs_expr, "b", width, signed, used_vars, param_map)
                if signed
                  "¬ ((#{a}).msb ≠ (#{b}).msb ∧ (#{a} - #{b}).msb ≠ (#{a}).msb)"
                else
@@ -275,19 +385,23 @@ module CrystalVerifier::Backend
              when CIR::PrimOp::MulChecked
                lhs_expr = expr.target || expr.args[0]?
                rhs_expr = expr.target ? expr.args[0]? : expr.args[1]?
-               a = bv_operand(lhs_expr, "a", width, params, seen)
-               b = bv_operand(rhs_expr, "b", width, params, seen)
+               a = env.operand_to_lean(lhs_expr, "a", width, signed, used_vars, param_map)
+               b = env.operand_to_lean(rhs_expr, "b", width, signed, used_vars, param_map)
                dw = width * 2
                if signed
                  "((#{a}).signExtend #{dw} * (#{b}).signExtend #{dw}) = (#{a} * #{b}).signExtend #{dw}"
                else
                  "((#{a}).zeroExtend #{dw} * (#{b}).zeroExtend #{dw}) = (#{a} * #{b}).zeroExtend #{dw}"
                end
+             when CIR::PrimOp::NegChecked
+               src_expr = expr.target || expr.args[0]?
+               a = env.operand_to_lean(src_expr, "a", width, true, used_vars, param_map)
+               "#{a} ≠ #{bv_int_min_hex(width)}"
              when CIR::PrimOp::FloorDiv, CIR::PrimOp::TruncDiv
                lhs_expr = expr.target || expr.args[0]?
                rhs_expr = expr.target ? expr.args[0]? : expr.args[1]?
-               a = bv_operand(lhs_expr, "a", width, params, seen)
-               b = bv_operand(rhs_expr, "b", width, params, seen)
+               a = env.operand_to_lean(lhs_expr, "a", width, signed, used_vars, param_map)
+               b = env.operand_to_lean(rhs_expr, "b", width, signed, used_vars, param_map)
                if signed
                  "#{b} ≠ 0##{width} ∧ ¬ (#{a} = #{bv_int_min_hex(width)} ∧ #{b} = #{bv_all_ones_hex(width)})"
                else
@@ -295,48 +409,153 @@ module CrystalVerifier::Backend
                end
              when CIR::PrimOp::FloorMod, CIR::PrimOp::TruncMod
                rhs_expr = expr.target ? expr.args[0]? : expr.args[1]?
-               b = bv_operand(rhs_expr, "b", width, params, seen)
+               b = env.operand_to_lean(rhs_expr, "b", width, signed, used_vars, param_map)
                "#{b} ≠ 0##{width}"
              when CIR::PrimOp::SliceIndexChecked
-               idx_expr = expr.args[0]?
-               len_expr = expr.args[1]?
-               idx = bv_operand(idx_expr, "i", 32, params, seen)
-               len = bv_operand(len_expr, "s_len", 32, params, seen)
-               "BitVec.ult #{idx} #{len}"
+               first_arg = expr.target || expr.args[0]?
+               if first_arg && PathEnv.collection_type?(first_arg.type_name)
+                 col_raw = env.extract_var_name(first_arg) || "s"
+                 col_ssa = env.current_ssa(col_raw, first_arg.type_name)
+                 len = PathEnv.size_var(col_ssa)
+                 param_map[len] ||= {"#{col_raw}.size", "Int32"}
+                 used_vars << len
+                 idx_expr = expr.target ? expr.args[0]? : expr.args[1]?
+                 idx = env.operand_to_lean(idx_expr, "i", 32, true, used_vars, param_map)
+                 "BitVec.sle 0#32 #{idx} ∧ BitVec.slt #{idx} #{len}"
+               else
+                 idx_expr = expr.args[0]?
+                 len_expr = expr.args[1]?
+                 idx = env.operand_to_lean(idx_expr, "i", 32, true, used_vars, param_map)
+                 len = env.operand_to_lean(len_expr, "s_len", 32, true, used_vars, param_map)
+                 "BitVec.ult #{idx} #{len}"
+               end
              when CIR::PrimOp::ArrayIndexSignedChecked
-               idx_expr = expr.args[0]?
-               len_expr = expr.args[1]?
-               idx = bv_operand(idx_expr, "i", 32, params, seen)
-               len = bv_operand(len_expr, "a_len", 32, params, seen)
-               "BitVec.sle 0#32 #{len} → (BitVec.sle (-#{len}) #{idx} ∧ BitVec.slt #{idx} #{len})"
+               first_arg = expr.target || expr.args[0]?
+               if first_arg && PathEnv.collection_type?(first_arg.type_name)
+                 col_raw = env.extract_var_name(first_arg) || "arr"
+                 col_ssa = env.current_ssa(col_raw, first_arg.type_name)
+                 len = PathEnv.size_var(col_ssa)
+                 param_map[len] ||= {"#{col_raw}.size", "Int32"}
+                 used_vars << len
+                 idx_expr = expr.target ? expr.args[0]? : expr.args[1]?
+                 idx = env.operand_to_lean(idx_expr, "i", 32, true, used_vars, param_map)
+                 "BitVec.sle 0#32 #{len} → (BitVec.sle (-#{len}) #{idx} ∧ BitVec.slt #{idx} #{len})"
+               else
+                 idx_expr = expr.args[0]?
+                 len_expr = expr.args[1]?
+                 idx = env.operand_to_lean(idx_expr, "i", 32, true, used_vars, param_map)
+                 len = env.operand_to_lean(len_expr, "a_len", 32, true, used_vars, param_map)
+                 "BitVec.sle 0#32 #{len} → (BitVec.sle (-#{len}) #{idx} ∧ BitVec.slt #{idx} #{len})"
+               end
              when CIR::PrimOp::IntCastChecked
                src_expr = expr.target || expr.args[0]?
-               src_w, _src_signed = src_expr ? int_width_and_signed(src_expr.type_name) : {64, true}
-               x = bv_operand(src_expr, "x", src_w, params, seen)
-               if src_w > width
-                 if signed
-                   min_v = (1_u128 << (width - 1))
-                   max_v = min_v - 1
-                   "BitVec.sle (BitVec.ofInt #{src_w} (-#{min_v})) #{x} ∧ BitVec.sle #{x} (BitVec.ofInt #{src_w} #{max_v})"
-                 else
-                   max_v = ((1_u128 << width) - 1)
-                   "BitVec.ule #{x} #{max_v}##{src_w}"
-                 end
-               else
-                 "#{x} = #{x}"
+               src_type = src_expr.try(&.type_name) || "Int64"
+               if src_expr && (sraw = env.extract_var_name(src_expr))
+                 sssa = env.current_ssa(sraw, src_type)
+                 src_type = env.var_types[sssa]? || src_type
                end
+               src_w, src_signed = int_width_and_signed(src_type)
+               x = env.operand_to_lean(src_expr, "x", src_w, src_signed, used_vars, param_map)
+               build_int_cast_prop(x, src_w, src_signed, width, signed)
              when CIR::PrimOp::NotNilChecked
-               params << "(opt_val : Option Unit)"
-               "opt_val.isSome = true"
+               if (src_expr = expr.target || expr.args[0]?) && (sraw = env.extract_var_name(src_expr))
+                 ssa = env.current_ssa(sraw, src_expr.type_name)
+                 param_map[ssa] = {sraw, src_expr.type_name}
+                 used_vars << ssa
+                 extra_params << "(#{ssa} : Option Unit)"
+                 "#{ssa}.isSome = true"
+               else
+                 extra_params << "(opt_val : Option Unit)"
+                 param_map["opt_val"] = {"opt_val", "Nilable"}
+                 "opt_val.isSome = true"
+               end
              when CIR::PrimOp::UnionDowncastChecked
-               params << "(u : CrystalVerifier.Union2 Unit Unit)"
-               "u.isLeft = true"
+               if (src_expr = expr.target || expr.args[0]?) && (sraw = env.extract_var_name(src_expr))
+                 ssa = env.current_ssa(sraw, src_expr.type_name)
+                 param_map[ssa] = {sraw, src_expr.type_name}
+                 used_vars << ssa
+                 extra_params << "(#{ssa} : CrystalVerifier.Union2 Unit Unit)"
+                 "#{ssa}.isLeft = true"
+               else
+                 extra_params << "(u : CrystalVerifier.Union2 Unit Unit)"
+                 param_map["u"] = {"u", "Union"}
+                 "u.isLeft = true"
+               end
              else
                "True"
              end
 
+      rel_facts = env.relevant_facts(used_vars)
+      active_guards = rel_facts.map(&.crystal_text)
+
+      # Collect any extra variables referenced solely in relevant path facts.
+      rel_facts.each do |f|
+        f.vars_used.each do |v|
+          next if param_map.has_key?(v)
+          vt = env.var_types[v]? || "Int32"
+          disp = env.display_names[v]? || v
+          param_map[v] = {disp, vt}
+        end
+      end
+
+      params = [] of String
+      param_map.each do |lean_id, (_disp, tname)|
+        next if extra_params.any? { |ep| ep.starts_with?("(#{lean_id} :") }
+        w, _s = int_width_and_signed(tname)
+        params << "(#{lean_id} : BitVec #{w})"
+      end
+      params.concat(extra_params)
+
+      rel_facts.each_with_index do |f, i|
+        params << "(h_#{i} : #{f.lean_prop})"
+      end
+
+      # Avoid `bv_decide` crash/error on empty BitVec hypothesis set or non-BitVec types;
+      # crystal_vc handles simp/omega/bv_decide/decide cleanly.
       sig = params.empty? ? "" : " " + params.join(" ")
-      "#{header}\ntheorem #{vc_id}#{sig} :\n    #{prop} := by\n  crystal_vc"
+      theorem = "#{header}\ntheorem #{vc_id}#{sig} :\n    #{prop} := by\n  crystal_vc"
+      vc_sig = "#{fn.id}|#{op}|#{prop}"
+      {theorem, active_guards, param_map, vc_sig}
+    end
+
+    private def self.build_int_cast_prop(
+      x : String,
+      src_w : Int32,
+      src_signed : Bool,
+      dst_w : Int32,
+      dst_signed : Bool,
+    ) : String
+      if src_signed && dst_signed
+        if src_w > dst_w
+          min_v = BigInt.new(1) << (dst_w - 1)
+          max_v = min_v - 1
+          "BitVec.sle (BitVec.ofInt #{src_w} (-#{min_v})) #{x} ∧ BitVec.sle #{x} (BitVec.ofInt #{src_w} #{max_v})"
+        else
+          "#{x} = #{x}"
+        end
+      elsif !src_signed && !dst_signed
+        if src_w > dst_w
+          max_v = (BigInt.new(1) << dst_w) - 1
+          "BitVec.ule #{x} #{max_v}##{src_w}"
+        else
+          "#{x} = #{x}"
+        end
+      elsif src_signed && !dst_signed
+        if src_w > dst_w
+          max_v = (BigInt.new(1) << dst_w) - 1
+          "BitVec.sle 0##{src_w} #{x} ∧ BitVec.sle #{x} (BitVec.ofInt #{src_w} #{max_v})"
+        else
+          "BitVec.sle 0##{src_w} #{x}"
+        end
+      else
+        # unsigned -> signed
+        if src_w >= dst_w
+          max_v = (BigInt.new(1) << (dst_w - 1)) - 1
+          "BitVec.ule #{x} #{max_v}##{src_w}"
+        else
+          "#{x} = #{x}"
+        end
+      end
     end
 
     def self.run_and_report(
@@ -407,6 +626,7 @@ module CrystalVerifier::Backend
             ob = thm_name ? by_id[thm_name]? : nil
 
             if ob
+              decoded = CounterexampleDecoder.decode(counterexample, ob.param_types)
               entries << GapEntry.new(
                 vc_id: ob.id,
                 fn_id: ob.fn_id,
@@ -419,6 +639,13 @@ module CrystalVerifier::Backend
                 lean_column: lean_col,
                 message: full_msg,
                 counterexample: counterexample,
+                active_guards: ob.active_guards,
+                decoded_counterexample: decoded,
+                snippet: read_snippet(ob.span.file, ob.span.line),
+                hint: CounterexampleDecoder.hint_for_op(ob.op.to_s),
+                tier: ob.tier,
+                priority_hint: ob.priority_hint,
+                vc_signature: ob.vc_signature,
               )
             else
               entries << GapEntry.new(
@@ -455,6 +682,18 @@ module CrystalVerifier::Backend
         gaps: entries,
         raw_output: output,
       )
+    end
+
+    private def self.read_snippet(file : String, line : Int32) : String?
+      return nil if file.empty? || line <= 0 || !File.exists?(file)
+      idx = 0
+      File.each_line(file) do |content|
+        idx += 1
+        return content.strip if idx == line
+      end
+      nil
+    rescue
+      nil
     end
 
     private def self.extract_counterexample(msg_lines : Array(String)) : String?
