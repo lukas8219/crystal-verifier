@@ -183,6 +183,45 @@ module CrystalVerifier::Lifecycle
     end
   end
 
+  # Line-number-resilient baseline ratchet for VCGen gaps, keyed by `(op, file, vc_signature)`.
+  module VCBaselineDiff
+    def self.save(
+      path : String,
+      gaps : Array(Tuple(String, String, String)),
+      root_dir : String? = nil,
+    ) : BaselineFile
+      entries = gaps.map do |(op, file, vc_sig)|
+        BaselineEntry.new(
+          code: "VC:#{op}",
+          file: BaselineDiff.normalize_path(file, root_dir),
+          message: vc_sig,
+        )
+      end
+      entries.sort_by!(&.key)
+      baseline = BaselineFile.new(entries: entries)
+      Dir.mkdir_p(File.dirname(path))
+      File.write(path, baseline.to_pretty_json + "\n")
+      baseline
+    end
+
+    def self.diff(
+      gaps : Array(Tuple(String, String, String, Int32, Int32)),
+      baseline_path : String,
+      root_dir : String? = nil,
+      changed_files : Set(String)? = nil,
+    ) : DiffResult
+      diags = gaps.map do |(op, file, vc_sig, line, col)|
+        CIR::Diagnostic.new(
+          code: "VC:#{op}",
+          severity: "error",
+          message: vc_sig,
+          span: CIR::Span.new(file, line, col),
+        )
+      end
+      BaselineDiff.diff(diags, baseline_path, root_dir: root_dir, changed_files: changed_files)
+    end
+  end
+
   struct SliceLockEntry
     include JSON::Serializable
 
@@ -385,10 +424,18 @@ module CrystalVerifier::Lifecycle
       targets = #{format_toml_array(targets)}
       shared_roots = #{format_toml_array(shared_roots)}
       baseline = "formal/mt_baseline.json"
+      vc_baseline = "formal/vc_baseline.json"
       drift_lock = "formal/drift.lock"
 
       [guarded_by]
       # "MyApp::Store#@items" = "@items_lock"
+
+      [boundaries]
+      # external_types = ["HTTP::Server::Context", "JSON::Any"]
+      # external_methods = ["*#parse*"]
+
+      [contracts]
+      # "MyApp::Math#safe_div" = ["requires: b != 0"]
 
       [invariants]
       # "MyApp::Queue" = ["@size >= 0"]

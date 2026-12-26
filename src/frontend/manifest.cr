@@ -11,12 +11,16 @@ module CrystalVerifier::Frontend
     property targets : Array(String)
     property shared_roots : Array(String)
     property baseline : String?
+    property vc_baseline : String?
     property drift_lock : String?
     property guarded_by : Hash(String, String)
     property immutables : Array(String)
     property invariants : Hash(String, Array(String))
     property slices : Hash(String, Array(String))
     property confined : Hash(String, Array(String)) = {} of String => Array(String)
+    property boundary_external_types : Array(String) = [] of String
+    property boundary_external_methods : Array(String) = [] of String
+    property contracts : Hash(String, Array(String)) = {} of String => Array(String)
     property audit_all_classes : Bool
 
     def initialize(
@@ -25,12 +29,16 @@ module CrystalVerifier::Frontend
       @targets : Array(String) = [] of String,
       @shared_roots : Array(String) = [] of String,
       @baseline : String? = nil,
+      @vc_baseline : String? = nil,
       @drift_lock : String? = nil,
       @guarded_by : Hash(String, String) = {} of String => String,
       @immutables : Array(String) = [] of String,
       @invariants : Hash(String, Array(String)) = {} of String => Array(String),
       @slices : Hash(String, Array(String)) = {} of String => Array(String),
       @confined : Hash(String, Array(String)) = {} of String => Array(String),
+      @boundary_external_types : Array(String) = [] of String,
+      @boundary_external_methods : Array(String) = [] of String,
+      @contracts : Hash(String, Array(String)) = {} of String => Array(String),
       @audit_all_classes : Bool = false,
     )
     end
@@ -43,12 +51,16 @@ module CrystalVerifier::Frontend
         targets: slice_targets.dup,
         shared_roots: @shared_roots.dup,
         baseline: @baseline,
+        vc_baseline: @vc_baseline,
         drift_lock: @drift_lock,
         guarded_by: @guarded_by.dup,
         immutables: @immutables.dup,
         invariants: @invariants.dup,
         slices: {} of String => Array(String),
         confined: @confined.dup,
+        boundary_external_types: @boundary_external_types.dup,
+        boundary_external_methods: @boundary_external_methods.dup,
+        contracts: @contracts.dup,
         audit_all_classes: false,
       )
     end
@@ -88,6 +100,7 @@ module CrystalVerifier::Frontend
           when "targets"           then manifest.targets = parse_string_array(val)
           when "shared_roots"      then manifest.shared_roots = parse_string_array(val)
           when "baseline"          then manifest.baseline = unquote(val)
+          when "vc_baseline"       then manifest.vc_baseline = unquote(val)
           when "drift_lock"        then manifest.drift_lock = unquote(val)
           when "immutables"        then manifest.immutables = parse_string_array(val)
           when "audit_all_classes" then manifest.audit_all_classes = (val == "true")
@@ -100,6 +113,13 @@ module CrystalVerifier::Frontend
           manifest.slices[key] = parse_string_array(val)
         when "confined"
           manifest.confined[key] = parse_string_array(val)
+        when "boundaries"
+          case key
+          when "external_types"   then manifest.boundary_external_types = parse_string_array(val)
+          when "external_methods" then manifest.boundary_external_methods = parse_string_array(val)
+          end
+        when "contracts"
+          manifest.contracts[key] = parse_string_array(val)
         end
       end
       manifest
