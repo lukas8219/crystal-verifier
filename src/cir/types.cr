@@ -273,4 +273,21 @@ module CIR
     )
     end
   end
+
+  MAX_JSON_NESTING = 8192
+
+  def self.to_json_deep(obj, pretty : Bool = false) : String
+    String.build do |io|
+      JSON.build(io, indent: pretty ? 2 : nil) do |builder|
+        builder.max_nesting = MAX_JSON_NESTING
+        obj.to_json(builder)
+      end
+    end
+  end
+
+  def self.from_json_deep(type : T.class, content : String) : T forall T
+    parser = JSON::PullParser.new(content)
+    parser.max_nesting = MAX_JSON_NESTING
+    type.new(parser)
+  end
 end

@@ -21,6 +21,7 @@ module CrystalVerifier::Frontend
     property boundary_external_types : Array(String) = [] of String
     property boundary_external_methods : Array(String) = [] of String
     property contracts : Hash(String, Array(String)) = {} of String => Array(String)
+    property flags : Array(String) = [] of String
     property audit_all_classes : Bool
 
     def initialize(
@@ -39,6 +40,7 @@ module CrystalVerifier::Frontend
       @boundary_external_types : Array(String) = [] of String,
       @boundary_external_methods : Array(String) = [] of String,
       @contracts : Hash(String, Array(String)) = {} of String => Array(String),
+      @flags : Array(String) = [] of String,
       @audit_all_classes : Bool = false,
     )
     end
@@ -61,6 +63,7 @@ module CrystalVerifier::Frontend
         boundary_external_types: @boundary_external_types.dup,
         boundary_external_methods: @boundary_external_methods.dup,
         contracts: @contracts.dup,
+        flags: @flags.dup,
         audit_all_classes: false,
       )
     end
@@ -103,6 +106,7 @@ module CrystalVerifier::Frontend
           when "vc_baseline"       then manifest.vc_baseline = unquote(val)
           when "drift_lock"        then manifest.drift_lock = unquote(val)
           when "immutables"        then manifest.immutables = parse_string_array(val)
+          when "flags"             then manifest.flags = parse_string_array(val)
           when "audit_all_classes" then manifest.audit_all_classes = (val == "true")
           end
         when "guarded_by"
@@ -130,17 +134,25 @@ module CrystalVerifier::Frontend
       return false if @targets.empty?
       base_type = full_type_name.includes?('(') ? full_type_name.split('(', 2).first : full_type_name
       qualified = def_name ? "#{base_type}##{def_name}" : base_type
+      qualified_dot = def_name ? "#{base_type}.#{def_name}" : base_type
       full_qualified = def_name ? "#{full_type_name}##{def_name}" : full_type_name
+      full_qualified_dot = def_name ? "#{full_type_name}.#{def_name}" : full_type_name
       @targets.any? do |pattern|
         if pattern.ends_with?('*')
           prefix = pattern[0...-1]
-          full_type_name.starts_with?(prefix) || base_type.starts_with?(prefix) || qualified.starts_with?(prefix)
+          full_type_name.starts_with?(prefix) ||
+            base_type.starts_with?(prefix) ||
+            qualified.starts_with?(prefix) ||
+            qualified_dot.starts_with?(prefix)
         else
           full_type_name == pattern ||
             base_type == pattern ||
             qualified == pattern ||
+            qualified_dot == pattern ||
             full_qualified == pattern ||
+            full_qualified_dot == pattern ||
             qualified.starts_with?("#{pattern}#") ||
+            qualified_dot.starts_with?("#{pattern}.") ||
             base_type.starts_with?("#{pattern}::")
         end
       end

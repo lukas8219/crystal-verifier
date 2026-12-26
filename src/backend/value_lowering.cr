@@ -85,31 +85,80 @@ module CrystalVerifier::Backend
       end
     end
 
-    def self.lower_typedef(td : CIR::TypeDef) : String
-      name = sanitize_ident(td.name)
+    LEAN_KEYWORDS = Set{
+      "type", "def", "theorem", "structure", "inductive", "where", "match",
+      "with", "if", "then", "else", "do", "let", "in", "fun", "by", "end",
+      "namespace", "open", "import", "instance", "class", "prec", "private",
+      "protected", "partial", "noncomputable", "unsafe", "axiom", "opaque",
+      "abbrev", "example", "deriving", "for", "return", "mut", "variable",
+      "section", "attribute", "syntax", "macro", "elab", "set_option",
+      "universe", "extends", "from", "have", "show", "calc", "exists",
+      "forall", "true", "false", "rec", "as", "at", "of", "to", "using",
+      "renaming", "hiding", "only", "export", "scoped", "local",
+    }
+
+    def self.decidable_primitive_type?(crystal_type : String) : Bool
+      t = crystal_type.strip
+      return false if t.empty? || t == "Unknown"
+      return true if INT_WIDTHS.has_key?(t)
+      return true if t.in?("Bool", "Nil", "String", "Bytes")
+      if t.ends_with?('?')
+        return decidable_primitive_type?(t[0...-1])
+      end
+      if t.starts_with?('(') && t.ends_with?(')') && t.includes?(" | Nil")
+        inner = t[1...-1].split(" | ").map(&.strip).reject { |m| m == "Nil" }
+        return inner.size == 1 && decidable_primitive_type?(inner.first)
+      end
+      false
+    end
+
+    def self.typedef_lean_safe?(td : CIR::TypeDef) : Bool
       case td.kind
       when CIR::TypeKind::Struct, CIR::TypeKind::Class
-        fields = td.fields.map { |f| "  #{f.name.lstrip('@')} : #{lower_type(f.type_name)}" }.join("\n")
+        td.fields.all? { |f| decidable_primitive_type?(f.type_name) }
+      when CIR::TypeKind::Enum
+        td.is_flags || (!td.fields.empty? && td.fields.all? { |f| !f.name.strip.empty? })
+      when CIR::TypeKind::Union
+        !td.variants.empty? && td.variants.all? { |v| decidable_primitive_type?(v) }
+      else
+        true
+      end
+    end
+
+    def self.lower_typedef(td : CIR::TypeDef) : String
+      name = escape_lean_ident(td.name)
+      deriving_clause = typedef_lean_safe?(td) ? "\n  deriving DecidableEq, Repr" : ""
+      case td.kind
+      when CIR::TypeKind::Struct, CIR::TypeKind::Class
+        fields = td.fields.map { |f| "  #{escape_lean_ident(f.name.lstrip('@'))} : #{lower_type(f.type_name)}" }.join("\n")
         # Rule #5: NEVER emit LinearOrder / LawfulEqOrd automatically for `include Comparable`
         note = td.includes_comparable ? "/-- Comparable lowered as raw `<=>` only; total order requires an explicit proof. -/\n" : ""
-        "#{note}structure #{name} where\n#{fields}\n  deriving DecidableEq, Repr"
+        "#{note}structure #{name} where\n#{fields}#{deriving_clause}"
       when CIR::TypeKind::Enum
         if td.is_flags
           "abbrev #{name} := CrystalVerifier.Flags 64"
         else
-          variants = td.fields.map { |f| "  | #{sanitize_ident(f.name)}" }.join("\n")
-          "inductive #{name} where\n#{variants}\n  deriving DecidableEq, Repr"
+          variants = td.fields.map { |f| "  | #{escape_lean_ident(f.name)}" }.join("\n")
+          "inductive #{name} where\n#{variants}#{deriving_clause}"
         end
       when CIR::TypeKind::Union
         if td.variants.size == 2
           "abbrev #{name} := CrystalVerifier.Union2 (#{lower_type(td.variants[0])}) (#{lower_type(td.variants[1])})"
         else
           variants = td.variants.map_with_index { |v, i| "  | v#{i} (x : #{lower_type(v)})" }.join("\n")
-          "inductive #{name} where\n#{variants}\n  deriving DecidableEq, Repr"
+          "inductive #{name} where\n#{variants}#{deriving_clause}"
         end
       else
         "-- #{td.kind}: #{name}"
       end
+    end
+
+    def self.escape_lean_ident(raw : String) : String
+      s = sanitize_ident(raw)
+      return "v" if s.empty?
+      s = "v_#{s}" if s[0].ascii_number?
+      s = "#{s}_" if LEAN_KEYWORDS.includes?(s)
+      s
     end
 
     def self.sanitize_ident(name : String) : String

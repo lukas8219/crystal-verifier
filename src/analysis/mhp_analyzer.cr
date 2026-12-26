@@ -828,6 +828,8 @@ module CrystalVerifier::Analysis
       end
     end
 
+    MULTI_SATURATED = "__mhp_multi__"
+
     private def propagate_fibers : Nil
       # Precompute direct non-spawn edges for each function so callees invoked
       # exclusively inside a `spawn` block only receive that spawn's FiberContext.
@@ -843,40 +845,105 @@ module CrystalVerifier::Analysis
         direct_edges[fn.id] = edges
       end
 
-      changed = true
-      while changed
-        changed = false
+      owner_fn_to_spawns = {} of String => Array(String)
+      parent_to_child_spawns = {} of String => Array(String)
+      @spawn_owner_fn.each do |spawn_id, owner_fn_id|
+        (owner_fn_to_spawns[owner_fn_id] ||= [] of String) << spawn_id
+        if psid = @spawn_parent_fiber[spawn_id]?
+          (parent_to_child_spawns[psid] ||= [] of String) << spawn_id
+        end
+      end
 
-        # Promote spawns inside multi-instance enclosing functions or spawns.
-        @spawn_owner_fn.each do |spawn_id, owner_fn_id|
-          next if @fiber_multi[spawn_id]?
-          parent_multi = false
-          if psid = @spawn_parent_fiber[spawn_id]?
-            parent_multi = @fiber_multi[psid]? || false
-          else
-            if fids = @fn_fiber_ids[owner_fn_id]?
-              parent_multi = fids.any? { |fid| @fiber_multi[fid]? || false }
-            end
-          end
-          if parent_multi
-            @fiber_multi[spawn_id] = true
-            changed = true
+      @fiber_multi[MULTI_SATURATED] = true
+
+      # Saturate any initially multi-instance or >=2-fiber sets immediately.
+      queue = Deque(String).new
+      queued = Set(String).new
+      enqueue = ->(fid : String) do
+        unless queued.includes?(fid)
+          queued << fid
+          queue << fid
+        end
+      end
+
+      @fn_fiber_ids.each do |fn_id, fids|
+        next if fids.empty?
+        if fids.size >= 2 || fids.any? { |fid| @fiber_multi[fid]? || false }
+          fids.clear
+          fids << MULTI_SATURATED
+        end
+        enqueue.call(fn_id)
+      end
+
+      # Promote spawns whose enclosing spawn is already multi-instance.
+      spawn_queue = Deque(String).new
+      @fiber_multi.each do |sid, is_multi|
+        spawn_queue << sid if is_multi && sid != MULTI_SATURATED
+      end
+      while sid = spawn_queue.shift?
+        parent_to_child_spawns[sid]?.try &.each do |child_sid|
+          unless @fiber_multi[child_sid]?
+            @fiber_multi[child_sid] = true
+            spawn_queue << child_sid
           end
         end
+      end
 
-        # Propagate fn_fibers across direct (non-spawn-only) call edges.
-        direct_edges.each do |fn_id, callees|
-          src_fids = @fn_fiber_ids[fn_id]?
-          next if !src_fids || src_fids.empty?
-          callees.each do |callee_id|
-            dst_fids = (@fn_fiber_ids[callee_id] ||= Set(String).new)
-            src_fids.each do |fid|
-              unless dst_fids.includes?(fid)
-                dst_fids << fid
-                changed = true
+      while fn_id = queue.shift?
+        queued.delete(fn_id)
+        src_fids = @fn_fiber_ids[fn_id]?
+        next if !src_fids || src_fids.empty?
+        src_multi = src_fids.includes?(MULTI_SATURATED) || src_fids.any? { |fid| @fiber_multi[fid]? || false }
+
+        if src_multi
+          owner_fn_to_spawns[fn_id]?.try &.each do |spawn_id|
+            next if @fiber_multi[spawn_id]?
+            @fiber_multi[spawn_id] = true
+            spawn_queue << spawn_id
+            while s = spawn_queue.shift?
+              parent_to_child_spawns[s]?.try &.each do |child_sid|
+                unless @fiber_multi[child_sid]?
+                  @fiber_multi[child_sid] = true
+                  spawn_queue << child_sid
+                end
               end
             end
           end
+        end
+
+        callees = direct_edges[fn_id]?
+        next unless callees
+        callees.each do |callee_id|
+          dst_fids = (@fn_fiber_ids[callee_id] ||= Set(String).new)
+          next if dst_fids.includes?(MULTI_SATURATED)
+
+          if src_multi
+            dst_fids.clear
+            dst_fids << MULTI_SATURATED
+            enqueue.call(callee_id)
+          else
+            added = false
+            src_fids.each do |fid|
+              unless dst_fids.includes?(fid)
+                dst_fids << fid
+                added = true
+              end
+            end
+            if dst_fids.size >= 2 || dst_fids.any? { |fid| @fiber_multi[fid]? || false }
+              dst_fids.clear
+              dst_fids << MULTI_SATURATED
+              added = true
+            end
+            enqueue.call(callee_id) if added
+          end
+        end
+      end
+
+      # One final sweep to saturate any fn holding a spawn_id promoted mid-worklist.
+      @fn_fiber_ids.each_value do |fids|
+        if fids.size >= 2 || fids.any? { |fid| @fiber_multi[fid]? || false }
+          fids.clear
+          fids << MULTI_SATURATED
         end
       end
     end

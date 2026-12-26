@@ -426,6 +426,7 @@ module CrystalVerifier::Lifecycle
       baseline = "formal/mt_baseline.json"
       vc_baseline = "formal/vc_baseline.json"
       drift_lock = "formal/drift.lock"
+      # flags = ["skip_videojs_download"]
 
       [guarded_by]
       # "MyApp::Store#@items" = "@items_lock"

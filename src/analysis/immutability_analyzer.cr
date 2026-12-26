@@ -19,7 +19,7 @@ module CrystalVerifier::Analysis
   #   published snapshots are never mutated (nor mutated inside `spawn`, after
   #   `Atomic#set`/`swap`/`compare_and_set`, or after `spawn`/`Channel#send`).
   class ImmutabilityAnalyzer
-    UNSAFE_COLLECTIONS = Set{"Hash", "Deque", "Set"}
+    UNSAFE_COLLECTIONS = Set{"Hash", "Deque", "Set", "Radix::Tree"}
 
     COLLECTION_MUTATING_METHODS = Set{
       "[]=", "push", "unshift", "pop", "pop?", "shift", "shift?",

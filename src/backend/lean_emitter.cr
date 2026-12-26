@@ -37,10 +37,19 @@ module CrystalVerifier::Backend
       code_parts = [] of String
       code_line_count = 0
 
+      emitted_type_names = Set(String).new
       mod.types.each do |td|
-        lowered = ValueLowering.lower_typedef(td)
-        code_parts << lowered
-        code_line_count += count_non_blank_non_comment(lowered)
+        is_decl = td.kind.in?(CIR::TypeKind::Struct, CIR::TypeKind::Class, CIR::TypeKind::Enum, CIR::TypeKind::Union)
+        lean_name = ValueLowering.escape_lean_ident(td.name)
+        if !ValueLowering.typedef_lean_safe?(td) || (is_decl && emitted_type_names.includes?(lean_name))
+          code_parts << "-- skipped non-primitive typedef #{td.name}"
+          code_line_count += {1 + td.fields.size, 1}.max
+        else
+          emitted_type_names << lean_name if is_decl
+          lowered = ValueLowering.lower_typedef(td)
+          code_parts << lowered
+          code_line_count += count_non_blank_non_comment(lowered)
+        end
       end
 
       mod.functions.each do |fn|

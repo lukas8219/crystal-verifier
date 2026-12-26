@@ -49,6 +49,9 @@ module CrystalVerifier::Backend
       "UInt128" => "_u128",
     }
 
+    OF_BOOL_IS_SOME_RE = /\ABitVec\.ofBool\s+([A-Za-z0-9_']+)\.isSome\z/
+    OF_BOOL_IS_LEFT_RE = /\ABitVec\.ofBool\s+([A-Za-z0-9_']+)\.isLeft\z/
+
     def self.decode(
       raw_counterexample : String?,
       param_types : Hash(String, Tuple(String, String)) = {} of String => Tuple(String, String),
@@ -64,6 +67,34 @@ module CrystalVerifier::Backend
         ident = entry[0...eq_idx].strip
         raw_val = entry[(eq_idx + 1)..].strip
         next if ident.empty? || raw_val.empty?
+
+        if m = OF_BOOL_IS_SOME_RE.match(ident)
+          vname = m[1]
+          crystal_name, crystal_type = param_types[vname]? || {vname, "Nilable"}
+          is_zero = raw_val.starts_with?("0x0#") || raw_val.starts_with?("0#")
+          bindings << DecodedBinding.new(
+            name: crystal_name,
+            crystal_type: crystal_type,
+            raw_bv: raw_val,
+            crystal_literal: is_zero ? "nil" : "non-nil",
+            label: is_zero ? "nil" : "non-nil",
+          )
+          next
+        elsif m = OF_BOOL_IS_LEFT_RE.match(ident)
+          vname = m[1]
+          crystal_name, crystal_type = param_types[vname]? || {vname, "Union"}
+          is_zero = raw_val.starts_with?("0x0#") || raw_val.starts_with?("0#")
+          bindings << DecodedBinding.new(
+            name: crystal_name,
+            crystal_type: crystal_type,
+            raw_bv: raw_val,
+            crystal_literal: is_zero ? "other_union_branch" : "expected_branch",
+            label: is_zero ? "wrong union variant" : nil,
+          )
+          next
+        end
+
+        next if ident.includes?(' ') || ident.includes?('\n') || ident.includes?('\t')
 
         crystal_name, crystal_type = param_types[ident]? || {ident, infer_type_from_bv(raw_val)}
         literal, label = decode_value(raw_val, crystal_type)
@@ -140,6 +171,9 @@ module CrystalVerifier::Backend
       info = ValueLowering::INT_WIDTHS[crystal_type]?
       signed = info ? info[1] : true
       eff_w = info ? info[0] : width
+      if eff_w <= 1
+        return {unsigned_val == 0 ? "false" : "true", nil}
+      end
       suffix = TYPE_SUFFIX[crystal_type]? || (signed ? "_i#{eff_w}" : "_u#{eff_w}")
 
       modulus = BigInt.new(1) << eff_w

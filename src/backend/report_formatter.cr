@@ -17,9 +17,10 @@ module CrystalVerifier::Backend
           total_vcs: report.total_vcs,
           discharged_vcs: report.discharged_vcs,
           failed_vcs: gaps.size,
-          exit_code: gaps.empty? ? 0 : 1,
+          exit_code: (gaps.empty? && report.lean_errors.empty?) ? 0 : 1,
           gaps: gaps,
           raw_output: report.raw_output,
+          lean_errors: report.lean_errors,
         )
         enriched.to_pretty_json
       when "agent"
@@ -56,7 +57,8 @@ module CrystalVerifier::Backend
         end
         tier_a = gaps.count { |g| g.tier == "A_external" }
         tier_b = gaps.size - tier_a
-        io << "Checked #{report.total_vcs} VCs (discharged=#{report.discharged_vcs}, gaps=#{gaps.size}, tier_a=#{tier_a}, tier_b=#{tier_b})\n"
+        lean_err_suffix = report.lean_errors.empty? ? "" : ", lean_errors=#{report.lean_errors.size}"
+        io << "Checked #{report.total_vcs} VCs (discharged=#{report.discharged_vcs}, gaps=#{gaps.size}, tier_a=#{tier_a}, tier_b=#{tier_b}#{lean_err_suffix})\n"
       end.rstrip
     end
 
@@ -69,11 +71,12 @@ module CrystalVerifier::Backend
       tier_b = gaps.size - tier_a
       payload = {
         "summary" => {
-          "total_vcs"  => report.total_vcs,
-          "discharged" => report.discharged_vcs,
-          "gaps"       => gaps.size,
-          "tier_a"     => tier_a,
-          "tier_b"     => tier_b,
+          "total_vcs"   => report.total_vcs,
+          "discharged"  => report.discharged_vcs,
+          "gaps"        => gaps.size,
+          "tier_a"      => tier_a,
+          "tier_b"      => tier_b,
+          "lean_errors" => report.lean_errors.size,
         },
         "gaps" => gaps.map do |g|
           loc_file = normalize_display_path(g.file, repo_dir)
@@ -95,6 +98,14 @@ module CrystalVerifier::Backend
               }
             end,
             "hint" => g.hint,
+          }
+        end,
+        "lean_errors" => report.lean_errors.map do |e|
+          loc_file = normalize_display_path(e.lean_file, repo_dir)
+          {
+            "vc_id"    => e.vc_id,
+            "location" => "#{loc_file}:#{e.lean_line}:#{e.lean_column}",
+            "message"  => e.message,
           }
         end,
       }
@@ -149,7 +160,7 @@ module CrystalVerifier::Backend
             "tool" => {
               "driver" => {
                 "name"    => "crystal-verifier",
-                "version" => "0.1.0",
+                "version" => "0.3.0",
                 "rules"   => rules,
               },
             },

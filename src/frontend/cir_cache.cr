@@ -7,19 +7,25 @@ module CrystalVerifier::Frontend
   # compiler flags, manifest settings, shard.lock, and repo .cr source hashes.
   module CirCache
     CACHE_DIR = ".formal-cache"
-    VERSION   = "cir-cache-v1"
+    VERSION   = "cir-cache-v2"
 
     def self.compute_key(
       entrypoint : String,
       repo_dir : String,
       manifest_content : String = "",
       flags : Array(String) = [] of String,
+      targets : Array(String) = [] of String,
+      slice_name : String = "",
+      audit_all_classes : Bool = false,
     ) : String
       digest = Digest::SHA256.new
       digest.update("#{VERSION}\n")
       digest.update("crystal:#{Crystal::VERSION}\n")
       digest.update("entry:#{File.expand_path(entrypoint)}\n")
       digest.update("flags:#{flags.sort.join(",")}\n")
+      digest.update("slice:#{slice_name}\n")
+      digest.update("targets:#{targets.sort.join(",")}\n")
+      digest.update("audit_all:#{audit_all_classes}\n")
       digest.update("manifest:#{Digest::SHA256.hexdigest(manifest_content)}\n")
 
       shard_lock = File.join(repo_dir, "shard.lock")
@@ -46,7 +52,7 @@ module CrystalVerifier::Frontend
     def self.load(repo_dir : String, key : String) : CIR::Module?
       path = cache_path(repo_dir, key)
       return nil unless File.exists?(path)
-      CIR::Module.from_json(File.read(path))
+      CIR.from_json_deep(CIR::Module, File.read(path))
     rescue
       nil
     end
@@ -55,7 +61,14 @@ module CrystalVerifier::Frontend
       dir = File.join(repo_dir, CACHE_DIR)
       Dir.mkdir_p(dir)
       path = cache_path(repo_dir, key)
-      File.write(path, mod.to_json)
+      tmp_path = "#{path}.tmp.#{Process.pid}.#{Random.rand(1_000_000)}"
+      begin
+        File.write(tmp_path, CIR.to_json_deep(mod, pretty: false))
+        File.rename(tmp_path, path)
+      rescue ex
+        File.delete?(tmp_path)
+        raise ex
+      end
       path
     end
 

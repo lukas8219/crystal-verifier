@@ -447,72 +447,101 @@ module CrystalVerifier::Analysis
     end
 
     private def propagate_fixed_point : Nil
-      changed = true
-      while changed
-        changed = false
+      processed_types = Set(String).new
+      processed_ivars = Set(String).new
+      processed_calls = Set(String).new
+      owner_shared_ivars = Hash(String, Int32).new(0)
+      last_alias_pass_count = {} of String => Int32
 
-        # 1. Propagate from Shared types to their fields, field types, and owned methods
-        @result.type_states.keys.each do |tname|
-          next unless @result.type_states[tname] == EscapeState::Shared
+      type_queue = Deque(String).new
+      ivar_queue = Deque(String).new
+      call_queue = Deque(String).new
+
+      @result.type_states.each { |k, v| type_queue << k if v == EscapeState::Shared }
+      @result.ivar_states.each { |k, v| ivar_queue << k if v == EscapeState::Shared }
+      @result.call_states.each { |k, v| call_queue << k if v == EscapeState::Shared }
+
+      while !type_queue.empty? || !ivar_queue.empty? || !call_queue.empty?
+        while tname = type_queue.shift?
+          next if processed_types.includes?(tname)
+          processed_types << tname
           if td = lookup_typedef(tname)
             td.fields.each do |f|
               if mark_ivar_shared(td.name, f.name, "field of shared type #{td.name}")
-                changed = true
+                ikey = EscapeAnalyzer.ivar_key(td.name, f.name)
+                ivar_queue << ikey
               end
-              if mark_referenced_types_shared(f.type_name, "reachable from field #{td.name}##{f.name}")
-                changed = true
+              extract_referenced_types(f.type_name).each do |ref_t|
+                next unless shareable_type?(ref_t)
+                if mark_type_shared(ref_t, "reachable from field #{td.name}##{f.name}")
+                  type_queue << ref_t
+                end
               end
             end
           end
           (@funcs_by_owner[tname]? || [] of CIR::Function).each do |fn|
             if mark_call_shared(fn.id, "method on shared type #{tname}")
-              changed = true
+              call_queue << fn.id
             end
           end
         end
 
-        # 2. Propagate from Shared ivars to their referenced types
-        @result.ivar_states.keys.each do |ikey|
-          next unless @result.ivar_states[ikey] == EscapeState::Shared
+        while ikey = ivar_queue.shift?
+          next if processed_ivars.includes?(ikey)
+          processed_ivars << ikey
           owner, ivar_name = split_ivar_key(ikey)
+          owner_shared_ivars[owner] += 1
           if f = find_field(owner, ivar_name)
-            if mark_referenced_types_shared(f.type_name, "reachable from shared ivar #{ikey}")
-              changed = true
+            extract_referenced_types(f.type_name).each do |ref_t|
+              next unless shareable_type?(ref_t)
+              if mark_type_shared(ref_t, "reachable from shared ivar #{ikey}")
+                type_queue << ref_t
+              end
+            end
+          end
+          (@funcs_by_owner[owner]? || [] of CIR::Function).each do |owner_fn|
+            if @result.call_states[owner_fn.id]? == EscapeState::Shared
+              call_queue << owner_fn.id
             end
           end
         end
 
-        # 3. Propagate interprocedurally through fn.calls for Shared functions
-        @result.call_states.keys.each do |fn_id|
-          next unless @result.call_states[fn_id] == EscapeState::Shared
+        while fn_id = call_queue.shift?
           fn = @funcs_by_id[fn_id]?
           next unless fn
+          first_visit = !processed_calls.includes?(fn_id)
+          cur_ivar_cnt = owner_shared_ivars[fn.owner]? || 0
+          needs_alias = first_visit || (last_alias_pass_count[fn_id]? != cur_ivar_cnt)
+          next unless first_visit || needs_alias
 
-          # Propagate through explicit fn.calls
-          fn.calls.each do |callee|
-            resolve_callees(callee).each do |target_fn|
-              if mark_call_shared(target_fn.id, "called by shared function #{fn.id}")
-                changed = true
-              end
-              if !target_fn.owner.empty? && shareable_type?(target_fn.owner)
-                if mark_type_shared(target_fn.owner, "receiver of call #{callee} from shared function #{fn.id}")
-                  changed = true
+          if first_visit
+            processed_calls << fn_id
+            fn.calls.each do |callee|
+              resolve_callees(callee).each do |target_fn|
+                if mark_call_shared(target_fn.id, "called by shared function #{fn.id}")
+                  call_queue << target_fn.id
+                end
+                if !target_fn.owner.empty? && shareable_type?(target_fn.owner)
+                  if mark_type_shared(target_fn.owner, "receiver of call #{callee} from shared function #{fn.id}")
+                    type_queue << target_fn.owner
+                  end
                 end
               end
-            end
-            # Also if callee references a user type directly (e.g. "Worker#process")
-            if owner = extract_callee_owner(callee)
-              if @types_by_name.has_key?(owner) && shareable_type?(owner)
-                if mark_type_shared(owner, "called via #{callee} from shared function #{fn.id}")
-                  changed = true
+              if owner = extract_callee_owner(callee)
+                if @types_by_name.has_key?(owner) && shareable_type?(owner)
+                  if mark_type_shared(owner, "called via #{callee} from shared function #{fn.id}")
+                    type_queue << owner
+                  end
                 end
               end
             end
           end
 
-          # Propagate local aliases of shared ivars and assignments into shared ivars
-          if propagate_function_aliases(fn)
-            changed = true
+          if needs_alias
+            last_alias_pass_count[fn_id] = cur_ivar_cnt
+            if propagate_function_aliases(fn)
+              @result.type_states.each { |k, v| type_queue << k if v == EscapeState::Shared && !processed_types.includes?(k) }
+            end
           end
         end
       end
@@ -837,6 +866,26 @@ module CrystalVerifier::Analysis
       end
     end
 
+    THREAD_SAFE_SYNC_BASES = Set{
+      "Channel", "Mutex", "Sync::Mutex", "RWLock", "Sync::RWLock",
+      "Atomic", "WaitGroup", "Sync::WaitGroup",
+    }
+
+    private def sync_safe_transfer_type?(type_name : String) : Bool
+      t = type_name.strip
+      return false if t.empty? || t == "Unknown"
+      EscapeAnalyzer.unwrap_union_members(t).all? do |member|
+        next true if member == "Nil" || immutable_type?(member)
+        base = EscapeAnalyzer.base_type_name(member)
+        THREAD_SAFE_SYNC_BASES.includes?(base) ||
+          base.ends_with?("::Channel") ||
+          base.ends_with?("::Mutex") ||
+          base.ends_with?("::RWLock") ||
+          base.ends_with?("::Atomic") ||
+          base.ends_with?("::WaitGroup")
+      end
+    end
+
     private def record_moves(
       fn : CIR::Function,
       captured : Array(Tuple(String, String, CIR::Span)),
@@ -853,7 +902,7 @@ module CrystalVerifier::Analysis
         seen_in_site << name
 
         tname = resolve_var_type(var_types, name, raw_type)
-        next if immutable_type?(tname)
+        next if immutable_type?(tname) || sync_safe_transfer_type?(tname)
 
         # If a previous send/spawn already moved this mutable value, capturing it
         # in a second send/spawn without a lock is also an alias-after-send bug.

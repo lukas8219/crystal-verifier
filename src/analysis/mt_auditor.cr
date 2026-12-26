@@ -42,7 +42,8 @@ module CrystalVerifier::Analysis
       "Mutex", "RWLock", "Fiber", "Regex", "Exception",
     }
 
-    UNSAFE_COLLECTIONS = Set{"Hash", "Deque", "Set"}
+    UNSAFE_COLLECTIONS         = Set{"Hash", "Deque", "Set", "Radix::Tree"}
+    GLOBAL_MUTABLE_COLLECTIONS = Set{"Hash", "Deque", "Set", "Array", "Radix::Tree"}
 
     STRING_CACHE_METHODS = Set{
       "size", "each_char", "chars", "char_at", "codepoint_at",
@@ -84,6 +85,8 @@ module CrystalVerifier::Analysis
       @diagnostics = [] of CIR::Diagnostic
       @seen_diags = Set(Tuple(String, String, Int32, Int32, String)).new
       @escape_result = nil
+      @global_getter_targets = {} of String => Tuple(String, String)
+      @mutated_globals = Set(String).new
     end
 
     def audit : Array(CIR::Diagnostic)
@@ -505,6 +508,7 @@ module CrystalVerifier::Analysis
       conf : ConfinementAnalyzer,
       mhp : MhpAnalyzer::Result,
     ) : Nil
+      index_global_collections
       ssl_accesses = {} of String => Array(AccessSite)
 
       @mod.functions.each do |fn|
@@ -515,6 +519,131 @@ module CrystalVerifier::Analysis
       end
 
       emit_ssl_duplex_diagnostics(ssl_accesses)
+    end
+
+    private def index_global_collections : Nil
+      @global_getter_targets.clear
+      @mutated_globals.clear
+
+      # Pass 1: discover simple getter methods returning mutable global/cvar/const collections.
+      @mod.functions.each do |fn|
+        next if fn.name == "initialize" || fn.body.empty?
+        if target = extract_global_collection_return(fn.body.last)
+          base_id = fn.id.split('@', 2).first
+          @global_getter_targets[base_id] = target
+          @global_getter_targets["#{fn.owner}.#{fn.name}"] = target unless fn.owner.empty?
+          @global_getter_targets["#{fn.owner}##{fn.name}"] = target unless fn.owner.empty?
+        end
+      end
+
+      # Pass 2: record every global/cvar/const collection that is written or mutated.
+      @mod.functions.each do |fn|
+        scan_mutated_globals_stmts(fn, fn.body)
+      end
+    end
+
+    private def extract_global_collection_return(stmt : CIR::Stmt) : Tuple(String, String)?
+      case stmt.kind
+      when "return", "expr"
+        if expr = stmt.expr
+          return global_collection_from_expr(expr)
+        end
+      when "if"
+        stmt.body.last?.try do |s|
+          if found = extract_global_collection_return(s)
+            return found
+          end
+        end
+        stmt.else_body.last?.try do |s|
+          if found = extract_global_collection_return(s)
+            return found
+          end
+        end
+      end
+      nil
+    end
+
+    private def global_collection_from_expr(expr : CIR::Expr) : Tuple(String, String)?
+      tname = expr.type_name
+      return nil if tname.empty? || tname == "Unknown" || tname.ends_with?(".class")
+      base = EscapeAnalyzer.base_type_name(tname)
+      return nil unless GLOBAL_MUTABLE_COLLECTIONS.includes?(base)
+
+      case expr.kind
+      when "cvar", "global"
+        name = expr.name || return nil
+        return {name, tname}
+      when "path"
+        name = expr.name || return nil
+        return {"const:#{name}", tname}
+      when "assign_expr"
+        if name = expr.name
+          return {name, tname} if name.starts_with?("@@") || name.starts_with?('$')
+        end
+      end
+      nil
+    end
+
+    private def scan_mutated_globals_stmts(fn : CIR::Function, stmts : Array(CIR::Stmt)) : Nil
+      stmts.each do |stmt|
+        if target = stmt.target
+          if target.starts_with?("@@") || target.starts_with?('$')
+            @mutated_globals << target
+          end
+        end
+        if cond = stmt.cond
+          scan_mutated_globals_expr(fn, cond)
+        end
+        if expr = stmt.expr
+          scan_mutated_globals_expr(fn, expr)
+        end
+        scan_mutated_globals_stmts(fn, stmt.body)
+        scan_mutated_globals_stmts(fn, stmt.else_body)
+        scan_mutated_globals_stmts(fn, stmt.ensure_body)
+      end
+    end
+
+    private def scan_mutated_globals_expr(fn : CIR::Function, expr : CIR::Expr) : Nil
+      if (expr.kind == "call" || expr.kind == "prim") && (mname = expr.name) && mname != "new"
+        recv = expr.target || (expr.kind == "prim" ? expr.args.first? : nil)
+        if recv && !MhpAnalyzer::PURE_READ_METHODS.includes?(mname)
+          if ginfo = resolve_global_collection_target(fn, recv)
+            @mutated_globals << ginfo[0]
+          end
+        end
+      end
+      if target = expr.target
+        scan_mutated_globals_expr(fn, target)
+      end
+      expr.args.each { |arg| scan_mutated_globals_expr(fn, arg) }
+      if block = expr.inlined_block
+        scan_mutated_globals_stmts(fn, block)
+      end
+    end
+
+    private def resolve_global_collection_target(fn : CIR::Function, target : CIR::Expr) : Tuple(String, String)?
+      if direct = global_collection_from_expr(target)
+        return direct
+      end
+      if target.kind == "call" && (mname = target.name)
+        if obj = target.target
+          owner = if obj.kind == "var" && obj.name == "self" && !fn.owner.empty?
+                    fn.owner
+                  elsif obj.kind == "path" && (oname = obj.name)
+                    oname
+                  elsif !obj.type_name.empty? && obj.type_name != "Unknown"
+                    obj.type_name.rchop(".class").rchop(":Module")
+                  else
+                    fn.owner
+                  end
+          unless owner.empty?
+            return @global_getter_targets["#{owner}.#{mname}"]? || @global_getter_targets["#{owner}##{mname}"]?
+          end
+        elsif !fn.owner.empty?
+          return @global_getter_targets["#{fn.owner}.#{mname}"]? || @global_getter_targets["#{fn.owner}##{mname}"]?
+        end
+      end
+      nil
     end
 
     private def walk_race_stmts(
@@ -618,9 +747,21 @@ module CrystalVerifier::Analysis
       recv_key, recv_type, required_lock = recv_info
       base = EscapeAnalyzer.base_type_name(recv_type)
       is_sync = lock_satisfied?(required_lock, active_locks)
+      is_global_key = recv_key.starts_with?("@@") || recv_key.starts_with?('$') || recv_key.starts_with?("const:")
 
-      # MT002: Unsynchronized shared Hash, Deque, or Set read/iteration/write
-      if UNSAFE_COLLECTIONS.includes?(base)
+      # MT002: Unsynchronized shared Hash, Deque, Set, Radix::Tree (or mutated global Array) read/iteration/write
+      if is_global_key
+        if GLOBAL_MUTABLE_COLLECTIONS.includes?(base) && @mutated_globals.includes?(recv_key)
+          unless is_sync || is_local_alloc
+            add_diagnostic(
+              code: CODE_COLLECTION_RACE,
+              severity: "error",
+              message: "unsynchronized #{base}##{method_name} on shared #{recv_key} without a lock (data race under -Dpreview_mt)",
+              span: call_span,
+            )
+          end
+        end
+      elsif UNSAFE_COLLECTIONS.includes?(base)
         owner_part, member_part = split_ivar_key(recv_key)
         is_ivar_key = !owner_part.empty? && member_part.starts_with?('@')
         is_confined_ivar = is_ivar_key && conf.confined_type?(owner_part) && !in_spawn
@@ -691,8 +832,9 @@ module CrystalVerifier::Analysis
     end
 
     # Resolves whether `target` refers to a Shared receiver (ivar, cvar, global,
-    # escaped local, or local alias of a shared ivar). Returns
-    # `{display_key, type_name, required_lock}` or `nil` if FiberLocal.
+    # constant mutable collection, getter of a global collection, escaped local,
+    # or local alias of a shared ivar). Returns `{display_key, type_name, required_lock}`
+    # or `nil` if FiberLocal.
     private def resolve_shared_receiver(
       fn : CIR::Function,
       target : CIR::Expr,
@@ -728,6 +870,16 @@ module CrystalVerifier::Analysis
         name = target.name || target.kind
         tname = resolve_type(target.type_name, var_types[name]?)
         return {name, tname, nil}
+      when "path"
+        if ginfo = global_collection_from_expr(target)
+          return {ginfo[0], ginfo[1], nil}
+        end
+        nil
+      when "call"
+        if ginfo = resolve_global_collection_target(fn, target)
+          return {ginfo[0], ginfo[1], nil}
+        end
+        nil
       else
         if name = target.name
           if name.starts_with?("@@") || name.starts_with?('$')

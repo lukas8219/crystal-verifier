@@ -32,32 +32,144 @@ module CrystalVerifier::Backend
       end
     end
 
+    def self.load_gaps_from_report(json_str : String) : Array(VCGen::GapEntry)
+      root = JSON.parse(json_str)
+      obj = root.as_h?
+      raise ArgumentError.new("Unsupported report JSON format: expected crystal-verifier --format=json or --format=agent output") unless obj
+
+      if obj.has_key?("lean_file")
+        return VCGen::GapReport.from_json(json_str).gaps
+      end
+
+      if gaps_any = obj["gaps"]?.try(&.as_a?)
+        return gaps_any.map do |item|
+          h = item.as_h?
+          raise ArgumentError.new("Unsupported report JSON format: gap entry must be an object") unless h
+          loc_file, loc_line, loc_col = parse_location(h["location"]?.try(&.as_s?) || "")
+          decoded = [] of DecodedBinding
+          if ce_arr = h["counterexample"]?.try(&.as_a?)
+            ce_arr.each do |b_any|
+              bh = b_any.as_h?
+              next unless bh
+              bname = bh["name"]?.try(&.as_s?) || ""
+              btype = bh["type"]?.try(&.as_s?) || "Unknown"
+              bcrystal = bh["crystal"]?.try(&.as_s?) || ""
+              blabel = bh["label"]?.try(&.as_s?)
+              next if bname.empty? || bcrystal.empty?
+              decoded << DecodedBinding.new(
+                name: bname,
+                crystal_type: btype,
+                raw_bv: bcrystal,
+                crystal_literal: bcrystal,
+                label: blabel,
+              )
+            end
+          end
+          guards = h["active_guards"]?.try(&.as_a?).try(&.compact_map(&.as_s?)) || [] of String
+          VCGen::GapEntry.new(
+            vc_id: h["vc_id"]?.try(&.as_s?) || "unknown",
+            fn_id: h["fn_id"]?.try(&.as_s?) || "unknown",
+            op: h["op"]?.try(&.as_s?) || "unknown",
+            file: loc_file,
+            line: loc_line,
+            column: loc_col,
+            lean_file: "",
+            lean_line: 0,
+            lean_column: 0,
+            message: h["hint"]?.try(&.as_s?) || "",
+            active_guards: guards,
+            decoded_counterexample: decoded,
+            snippet: h["snippet"]?.try(&.as_s?),
+            hint: h["hint"]?.try(&.as_s?),
+            tier: h["tier"]?.try(&.as_s?) || "B_internal",
+            priority_hint: h["priority_hint"]?.try(&.as_s?) || "P3-P4",
+          )
+        end
+      end
+
+      raise ArgumentError.new("Unsupported report JSON format: expected crystal-verifier --format=json or --format=agent output")
+    end
+
+    private def self.parse_location(loc : String) : Tuple(String, Int32, Int32)
+      return {"", 0, 0} if loc.empty?
+      last_colon = loc.rindex(':')
+      return {loc, 0, 0} unless last_colon
+      col_str = loc[(last_colon + 1)..]
+      before_col = loc[0...last_colon]
+      prev_colon = before_col.rindex(':')
+      return {loc, 0, 0} unless prev_colon
+      line_str = before_col[(prev_colon + 1)..]
+      file = before_col[0...prev_colon]
+      {file, line_str.to_i32? || 0, col_str.to_i32? || 0}
+    end
+
+    private def self.valid_param_ident?(name : String) : Bool
+      return false if name.empty? || name.includes?('.') || name.includes?('#')
+      /\A[a-z_][a-zA-Z0-9_]*\z/.matches?(name)
+    end
+
     def self.generate_repro_code(
       entrypoint : String,
       gap : VCGen::GapEntry,
       mod : CIR::Module? = nil,
       target_dir : String? = nil,
     ) : String?
-      fn = mod.try(&.functions.find { |f| f.id == gap.fn_id })
-      return nil if gap.decoded_counterexample.empty?
-      return nil unless fn
-      # Auto-invocable only when top-level / module-level function with primitive integer args
-      is_top_level = fn.owner == "Program" || fn.owner.empty?
-      is_class_method = fn.id.includes?(".")
-      return nil unless is_top_level || is_class_method
-      all_int = fn.params.all? { |p| ValueLowering::INT_WIDTHS.has_key?(p.type_name) }
-      return nil unless all_int
+      return nil if entrypoint.empty? || gap.decoded_counterexample.empty?
 
-      ce_by_name = {} of String => String
-      gap.decoded_counterexample.each do |b|
-        ce_by_name[b.name] = b.crystal_literal
+      invoke : String? = nil
+      if mod && (fn = mod.functions.find { |f| f.id == gap.fn_id })
+        # Auto-invocable only when top-level / module-level function with primitive integer args
+        is_top_level = fn.owner == "Program" || fn.owner.empty?
+        is_class_method = fn.id.includes?(".")
+        return nil unless is_top_level || is_class_method
+        all_int = fn.params.all? { |p| ValueLowering::INT_WIDTHS.has_key?(p.type_name) }
+        return nil unless all_int
+
+        ce_by_name = {} of String => String
+        gap.decoded_counterexample.each do |b|
+          ce_by_name[b.name] = b.crystal_literal
+        end
+
+        args = fn.params.map do |p|
+          ce_by_name[p.name]? || default_int_literal(p.type_name)
+        end
+
+        invoke = is_top_level ? "#{fn.name}(#{args.join(", ")})" : "#{fn.owner}.#{fn.name}(#{args.join(", ")})"
+      else
+        base_id = gap.fn_id.split('@', 2).first
+        return nil if base_id.empty? || base_id == "unknown"
+
+        bindings = gap.decoded_counterexample
+        return nil unless bindings.all? do |b|
+                            ValueLowering::INT_WIDTHS.has_key?(b.crystal_type) &&
+                            !b.name.ends_with?(".size") &&
+                            !b.name.ends_with?(".bytesize")
+                          end
+
+        call_target = if base_id.starts_with?("Program#")
+                        base_id.sub("Program#", "")
+                      elsif !base_id.includes?('#') && !base_id.includes?('.')
+                        base_id
+                      elsif !base_id.includes?('#') && (dot_idx = base_id.rindex('.'))
+                        owner = base_id[0...dot_idx]
+                        method_name = base_id[(dot_idx + 1)..]
+                        "#{owner}.#{method_name}"
+                      else
+                        nil
+                      end
+        return nil unless call_target
+
+        if bindings.size == 1
+          invoke = "#{call_target}(#{bindings.first.crystal_literal})"
+        elsif bindings.all? { |b| valid_param_ident?(b.name) }
+          named_args = bindings.map { |b| "#{b.name}: #{b.crystal_literal}" }.join(", ")
+          invoke = "#{call_target}(#{named_args})"
+        else
+          return nil
+        end
       end
 
-      args = fn.params.map do |p|
-        ce_by_name[p.name]? || default_int_literal(p.type_name)
-      end
-
-      invoke = is_top_level ? "#{fn.name}(#{args.join(", ")})" : "#{fn.owner}.#{fn.name}(#{args.join(", ")})"
+      return nil unless invoke
       expected_exn = expected_exception_for(gap.op)
       abs_ep = File.expand_path(entrypoint)
       req_path = if td = target_dir
@@ -191,7 +303,7 @@ module CrystalVerifier::Backend
       when "FloorDiv", "TruncDiv", "FloorMod", "TruncMod"
         "DivisionByZeroError | ArgumentError"
       when "SliceIndexChecked", "ArrayIndexSignedChecked"
-        "IndexError"
+        "IndexError | ArgumentError"
       when "NotNilChecked"
         "NilAssertionError"
       when "UnionDowncastChecked"

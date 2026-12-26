@@ -230,17 +230,9 @@ module CrystalVerifier::Backend
       return env unless rhs
 
       vars = Set{new_ssa}
-      case rhs.kind
-      when "lit_int"
-        if val = parse_int_literal(rhs)
-          w, signed = PathEnv.int_info(rhs_type)
-          if PathEnv.int_type?(rhs_type)
-            lit = bv_lit(val, w)
-            env.add_fact("#{new_ssa} = #{lit}", "#{raw_target} == #{val}", vars, rhs.span)
-            _ = signed
-          end
-        end
-      when "var", "ivar"
+      if rhs.kind == "call"
+        env.record_call_assignment(raw_target, new_ssa, rhs)
+      elsif rhs.kind == "var" || rhs.kind == "ivar"
         if src_name = rhs.name
           src_ssa = current_ssa(src_name, rhs.type_name)
           if src_ssa != new_ssa && PathEnv.int_type?(rhs.type_name) && (rhs.type_name == env.var_types[new_ssa]? || !env.var_types.has_key?(new_ssa))
@@ -249,26 +241,41 @@ module CrystalVerifier::Backend
             env.add_fact("#{new_ssa} = #{src_ssa}", "#{raw_target} == #{src_name}", vars, rhs.span)
           end
         end
-      when "call"
-        env.record_call_assignment(raw_target, new_ssa, rhs)
-      when "prim"
-        if rhs.op == CIR::PrimOp::IntCastChecked
-          if src_expr = rhs.args[0]?
-            if src_name = extract_var_name(src_expr)
-              src_ssa = current_ssa(src_name, src_expr.type_name)
-              src_w, src_s = PathEnv.int_info(src_expr.type_name)
-              dst_w, dst_s = PathEnv.int_info(rhs.type_name)
-              if PathEnv.int_type?(src_expr.type_name) && PathEnv.int_type?(rhs.type_name)
-                if dst_w >= src_w && src_s == dst_s
-                  ext_src = extend_bv(src_ssa, src_w, dst_w, src_s)
-                  env.add_fact("#{new_ssa} = #{ext_src}", "#{raw_target} == #{src_name}.#{rhs.name}", Set{new_ssa, src_ssa}, rhs.span)
-                end
+      elsif (val = eval_const_int(rhs)) && PathEnv.int_type?(rhs_type)
+        w, _signed = PathEnv.int_info(rhs_type)
+        lit = bv_lit(val, w)
+        env.add_fact("#{new_ssa} = #{lit}", "#{raw_target} == #{val}", vars, rhs.span)
+      elsif rhs.kind == "prim" && rhs.op == CIR::PrimOp::IntCastChecked
+        if src_expr = rhs.args[0]?
+          if src_name = extract_var_name(src_expr)
+            src_ssa = current_ssa(src_name, src_expr.type_name)
+            src_w, src_s = PathEnv.int_info(src_expr.type_name)
+            dst_w, dst_s = PathEnv.int_info(rhs.type_name)
+            if PathEnv.int_type?(src_expr.type_name) && PathEnv.int_type?(rhs.type_name)
+              if dst_w >= src_w && src_s == dst_s
+                ext_src = extend_bv(src_ssa, src_w, dst_w, src_s)
+                env.add_fact("#{new_ssa} = #{ext_src}", "#{raw_target} == #{src_name}.#{rhs.name}", Set{new_ssa, src_ssa}, rhs.span)
               end
             end
           end
         end
       end
       env
+    end
+
+    def self.non_empty_split_call?(expr : CIR::Expr) : Bool
+      return false unless expr.kind == "call" && expr.name == "split"
+      return false unless expr.target.try(&.type_name) == "String"
+      return false if expr.args.empty?
+      return false if expr.value.try(&.as_s?) == "remove_empty"
+      return false unless expr.inlined_block.nil?
+      # Crystal 1.22.3 lowers `remove_empty: true` into a positional Bool arg.
+      expr.args.each do |arg|
+        if arg.type_name == "Bool" || arg.kind == "lit_bool"
+          return false unless arg.kind == "lit_bool" && arg.value.try(&.as_bool?) == false
+        end
+      end
+      true
     end
 
     # Collects all variable/ivar names written within a list of statements.
@@ -346,11 +353,10 @@ module CrystalVerifier::Backend
       param_map : Hash(String, Tuple(String, String)),
     ) : String
       if e = expr
+        if folded = eval_const_int(e)
+          return bv_lit(folded, target_width)
+        end
         case e.kind
-        when "lit_int"
-          if val = parse_int_literal(e)
-            return bv_lit(val, target_width)
-          end
         when "var", "ivar"
           if raw = e.name
             ssa = current_ssa(raw, e.type_name)
@@ -377,6 +383,7 @@ module CrystalVerifier::Backend
               @display_names[sz_var] ||= "#{col_raw}.#{e.name}"
               param_map[sz_var] ||= {"#{col_raw}.#{e.name}", "Int32"}
               used_vars << sz_var
+              add_fact("BitVec.sle 0#32 #{sz_var}", "#{col_raw}.#{e.name} >= 0", Set{sz_var}, e.span)
               if target_width == 32
                 return sz_var
               elsif target_width > 32
@@ -432,6 +439,89 @@ module CrystalVerifier::Backend
       nil
     rescue
       nil
+    end
+
+    # Folds constant integer expressions strictly when the exact BigInt result
+    # fits within the expression's target Crystal integer bounds so real
+    # constant overflows are never hidden.
+    def eval_const_int(expr : CIR::Expr, depth : Int32 = 0) : BigInt?
+      return nil if depth > 16
+      return parse_int_literal(expr) if expr.kind == "lit_int"
+      return nil unless expr.kind == "prim"
+      op = expr.op || return nil
+      return nil unless PathEnv.int_type?(expr.type_name)
+      w, signed = PathEnv.int_info(expr.type_name)
+
+      result : BigInt? = case op
+      when CIR::PrimOp::NegChecked
+        src = expr.target || expr.args[0]? || return nil
+        v = eval_const_int(src, depth + 1) || return nil
+        -v
+      when CIR::PrimOp::AddChecked
+        lhs = expr.target || expr.args[0]? || return nil
+        rhs = expr.target ? expr.args[0]? : expr.args[1]?
+        return nil unless rhs
+        lv = eval_const_int(lhs, depth + 1) || return nil
+        rv = eval_const_int(rhs, depth + 1) || return nil
+        lv + rv
+      when CIR::PrimOp::SubChecked
+        lhs = expr.target || expr.args[0]? || return nil
+        rhs = expr.target ? expr.args[0]? : expr.args[1]?
+        return nil unless rhs
+        lv = eval_const_int(lhs, depth + 1) || return nil
+        rv = eval_const_int(rhs, depth + 1) || return nil
+        lv - rv
+      when CIR::PrimOp::MulChecked
+        lhs = expr.target || expr.args[0]? || return nil
+        rhs = expr.target ? expr.args[0]? : expr.args[1]?
+        return nil unless rhs
+        lv = eval_const_int(lhs, depth + 1) || return nil
+        rv = eval_const_int(rhs, depth + 1) || return nil
+        lv * rv
+      when CIR::PrimOp::FloorDiv
+        lhs = expr.target || expr.args[0]? || return nil
+        rhs = expr.target ? expr.args[0]? : expr.args[1]?
+        return nil unless rhs
+        lv = eval_const_int(lhs, depth + 1) || return nil
+        rv = eval_const_int(rhs, depth + 1) || return nil
+        return nil if rv == 0
+        lv // rv
+      when CIR::PrimOp::CrystalShl
+        lhs = expr.target || expr.args[0]? || return nil
+        rhs = expr.target ? expr.args[0]? : expr.args[1]?
+        return nil unless rhs
+        lv = eval_const_int(lhs, depth + 1) || return nil
+        rv = eval_const_int(rhs, depth + 1) || return nil
+        return nil if rv < 0 || rv > 128
+        lv << rv.to_i32
+      when CIR::PrimOp::CrystalShr
+        lhs = expr.target || expr.args[0]? || return nil
+        rhs = expr.target ? expr.args[0]? : expr.args[1]?
+        return nil unless rhs
+        lv = eval_const_int(lhs, depth + 1) || return nil
+        rv = eval_const_int(rhs, depth + 1) || return nil
+        return nil if rv < 0 || rv > 128
+        lv >> rv.to_i32
+      when CIR::PrimOp::IntCastChecked
+        src = expr.target || expr.args[0]? || return nil
+        eval_const_int(src, depth + 1)
+      else
+        nil
+      end
+      return nil unless val = result
+      return nil unless fits_int_bounds?(val, w, signed)
+      val
+    rescue
+      nil
+    end
+
+    private def fits_int_bounds?(val : BigInt, width : Int32, signed : Bool) : Bool
+      if signed
+        sign_bit = BigInt.new(1) << (width - 1)
+        val >= -sign_bit && val <= sign_bit - 1
+      else
+        val >= 0 && val <= (BigInt.new(1) << width) - 1
+      end
     end
 
     def bv_lit(val : BigInt, width : Int32) : String
@@ -583,6 +673,13 @@ module CrystalVerifier::Backend
 
     protected def record_call_assignment(raw_target : String, new_ssa : String, rhs : CIR::Expr) : Nil
       name = rhs.name || return
+      if PathEnv.non_empty_split_call?(rhs)
+        sz_var = PathEnv.size_var(new_ssa)
+        @var_types[sz_var] = "Int32"
+        @display_names[sz_var] = "#{raw_target}.size"
+        add_fact("BitVec.sle 1#32 #{sz_var}", "#{raw_target}.size >= 1", Set{sz_var}, rhs.span)
+        return
+      end
       rhs_type = rhs.type_name
       return unless PathEnv.int_type?(rhs_type)
       w, signed = PathEnv.int_info(rhs_type)
@@ -622,7 +719,16 @@ module CrystalVerifier::Backend
             add_fact(format_cmp_prop(CIR::PrimOp::Gte, new_ssa, b_lean, signed), "#{raw_target} >= #{expr_display(b)}", used.dup, rhs.span)
           end
         end
+      when "copy"
+        if obj = rhs.target
+          tname = obj.type_name
+          tlabel = obj.name || ""
+          if tname == "IO" || tname.starts_with?("IO::") || tname == "IO.class" || tlabel == "IO"
+            add_fact(format_cmp_prop(CIR::PrimOp::Gte, new_ssa, "0##{w}", signed), "#{raw_target} >= 0", Set{new_ssa}, rhs.span)
+          end
+        end
       when "size", "bytesize"
+        add_fact(format_cmp_prop(CIR::PrimOp::Gte, new_ssa, "0##{w}", signed), "#{raw_target} >= 0", Set{new_ssa}, rhs.span)
         if obj = rhs.target
           if col_raw = extract_var_name(obj)
             col_ssa = current_ssa(col_raw, obj.type_name)
@@ -650,6 +756,7 @@ module CrystalVerifier::Backend
       return true if expr.kind == "lit_int"
       return true if PathEnv.int_type?(type_name)
       return true if expr.kind == "call" && (expr.name == "size" || expr.name == "bytesize")
+      return true unless eval_const_int(expr).nil?
       false
     end
 
@@ -664,10 +771,10 @@ module CrystalVerifier::Backend
     end
 
     private def cmp_operand(expr : CIR::Expr, target_w : Int32, _src_signed_hint : Bool, used : Set(String)) : String?
+      if folded = eval_const_int(expr)
+        return bv_lit(folded, target_w)
+      end
       case expr.kind
-      when "lit_int"
-        val = parse_int_literal(expr) || return nil
-        return bv_lit(val, target_w)
       when "var", "ivar"
         raw = expr.name || return nil
         ssa = current_ssa(raw, expr.type_name)
@@ -683,6 +790,7 @@ module CrystalVerifier::Backend
             @var_types[sz_var] ||= "Int32"
             @display_names[sz_var] ||= "#{col_raw}.#{expr.name}"
             used << sz_var
+            add_fact("BitVec.sle 0#32 #{sz_var}", "#{col_raw}.#{expr.name} >= 0", Set{sz_var}, expr.span)
             return extend_bv(sz_var, 32, target_w, true)
           end
         end

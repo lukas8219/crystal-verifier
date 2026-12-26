@@ -356,8 +356,23 @@ module CrystalVerifier::Backend
       LEAN_KEYWORDS.includes?(name) ? "«#{name}»" : name
     end
 
+    def self.sanitize_namespace(ns : String?) : String?
+      return nil unless ns
+      trimmed = ns.strip
+      return nil if trimmed.empty?
+      parts = trimmed.gsub("::", ".").split('.').map(&.strip).reject(&.empty?)
+      return nil if parts.empty?
+      parts.map do |seg|
+        clean = seg.gsub(/[^A-Za-z0-9_]/, "_")
+        clean = "v" if clean.empty?
+        clean = "v_#{clean}" if clean[0].ascii_number?
+        escape_lean_ident(clean)
+      end.join(".")
+    end
+
     private class Emitter
-      def initialize(@mod : CIR::Module, @namespace : String?)
+      def initialize(@mod : CIR::Module, namespace : String?)
+        @namespace = PureFunctionEmitter.sanitize_namespace(namespace)
         @emitted_types = {} of String => EmittedTypeInfo
         @emitted_type_names = [] of String
         @used_type_lean_names = Set(String).new
