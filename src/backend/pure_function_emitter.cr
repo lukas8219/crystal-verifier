@@ -34,6 +34,8 @@ module CrystalVerifier::Backend
       CrystalString
       BytesView
       Option
+      List
+      AssocList
       UserType
     end
 
@@ -44,6 +46,7 @@ module CrystalVerifier::Backend
       getter name : String
       getter crystal_name : String
       getter inner : LeanType?
+      getter val_type : LeanType?
       getter? is_literal : Bool
 
       def initialize(
@@ -53,6 +56,7 @@ module CrystalVerifier::Backend
         @name : String = "",
         @crystal_name : String = "",
         @inner : LeanType? = nil,
+        @val_type : LeanType? = nil,
         @is_literal : Bool = false,
       )
       end
@@ -84,6 +88,14 @@ module CrystalVerifier::Backend
 
       def self.option(inner : LeanType) : LeanType
         new(LeanTypeKind::Option, crystal_name: "#{inner.crystal_name}?", inner: inner)
+      end
+
+      def self.list(elem : LeanType) : LeanType
+        new(LeanTypeKind::List, crystal_name: "Array(#{elem.crystal_name})", inner: elem)
+      end
+
+      def self.assoc_list(key_t : LeanType, val_t : LeanType) : LeanType
+        new(LeanTypeKind::AssocList, crystal_name: "Hash(#{key_t.crystal_name}, #{val_t.crystal_name})", inner: key_t, val_type: val_t)
       end
 
       def self.user(lean_name : String, crystal_name : String) : LeanType
@@ -118,6 +130,14 @@ module CrystalVerifier::Backend
         @kind == LeanTypeKind::Option
       end
 
+      def list? : Bool
+        @kind == LeanTypeKind::List
+      end
+
+      def assoc_list? : Bool
+        @kind == LeanTypeKind::AssocList
+      end
+
       def user? : Bool
         @kind == LeanTypeKind::UserType
       end
@@ -133,6 +153,13 @@ module CrystalVerifier::Backend
         when LeanTypeKind::Option
           inner_str = @inner.not_nil!.to_lean_atom
           "Option #{inner_str}"
+        when LeanTypeKind::List
+          elem_str = @inner.not_nil!.to_lean_atom
+          "List #{elem_str}"
+        when LeanTypeKind::AssocList
+          k_str = @inner.not_nil!.to_lean
+          v_str = @val_type.not_nil!.to_lean
+          "List (#{k_str} × #{v_str})"
         when LeanTypeKind::UserType then @name
         else
           raise SkipError.new("unhandled Lean type kind #{@kind}")
@@ -149,8 +176,11 @@ module CrystalVerifier::Backend
         case @kind
         when LeanTypeKind::BitVec
           @width == other.width && @signed == other.signed
-        when LeanTypeKind::Option
+        when LeanTypeKind::Option, LeanTypeKind::List
           @inner.not_nil!.same_type?(other.inner.not_nil!)
+        when LeanTypeKind::AssocList
+          @inner.not_nil!.same_type?(other.inner.not_nil!) &&
+            @val_type.not_nil!.same_type?(other.val_type.not_nil!)
         when LeanTypeKind::UserType
           @name == other.name
         else
@@ -160,9 +190,8 @@ module CrystalVerifier::Backend
 
       def uses_crystal_string? : Bool
         return true if @kind == LeanTypeKind::CrystalString
-        if i = @inner
-          return i.uses_crystal_string?
-        end
+        return true if @inner.try(&.uses_crystal_string?)
+        return true if @val_type.try(&.uses_crystal_string?)
         false
       end
     end
@@ -470,6 +499,13 @@ module CrystalVerifier::Backend
         return true if ValueLowering::INT_WIDTHS.has_key?(tname)
         return true if tname.in?("Bool", "Nil", "String", "Bytes")
         return true if candidates.has_key?(tname)
+        if (tname.starts_with?("Array(") || tname.starts_with?("Slice(")) && tname.ends_with?(')')
+          return field_type_lowerable?(tname[6...-1].strip, candidates)
+        end
+        if tname.starts_with?("Hash(") && tname.ends_with?(')')
+          parts = split_top_level_comma(tname[5...-1])
+          return parts.size == 2 && field_type_lowerable?(parts[0].strip, candidates) && field_type_lowerable?(parts[1].strip, candidates)
+        end
         if inner = unwrap_option_type_name(tname)
           return field_type_lowerable?(inner, candidates)
         end
@@ -479,6 +515,11 @@ module CrystalVerifier::Backend
       private def collect_type_deps(tname : String, candidates : Hash(String, CIR::TypeDef), out_deps : Set(String)) : Nil
         if candidates.has_key?(tname)
           out_deps << tname
+        elsif (tname.starts_with?("Array(") || tname.starts_with?("Slice(")) && tname.ends_with?(')')
+          collect_type_deps(tname[6...-1].strip, candidates, out_deps)
+        elsif tname.starts_with?("Hash(") && tname.ends_with?(')')
+          parts = split_top_level_comma(tname[5...-1])
+          parts.each { |p| collect_type_deps(p.strip, candidates, out_deps) }
         elsif inner = unwrap_option_type_name(tname)
           collect_type_deps(inner, candidates, out_deps)
         end
@@ -638,6 +679,20 @@ module CrystalVerifier::Backend
         else
           if et = @emitted_types[tname]?
             LeanType.user(et.lean_name, tname)
+          elsif (tname.starts_with?("Array(") || tname.starts_with?("Slice(")) && tname.ends_with?(')')
+            prefix_len = tname.starts_with?("Array(") ? 6 : 6
+            inner_str = tname[prefix_len...-1].strip
+            if inner = resolve_lean_type(inner_str, owner_crystal_name)
+              LeanType.list(inner)
+            end
+          elsif tname.starts_with?("Hash(") && tname.ends_with?(')')
+            inner_str = tname[5...-1]
+            parts = split_top_level_comma(inner_str)
+            if parts.size == 2
+              kt = resolve_lean_type(parts[0].strip, owner_crystal_name)
+              vt = resolve_lean_type(parts[1].strip, owner_crystal_name)
+              LeanType.assoc_list(kt, vt) if kt && vt
+            end
           elsif inner_name = unwrap_option_type_name(tname)
             if inner = resolve_lean_type(inner_name, owner_crystal_name)
               LeanType.option(inner)
@@ -648,6 +703,22 @@ module CrystalVerifier::Backend
         end
       end
 
+      private def split_top_level_comma(s : String) : Array(String)
+        parts = [] of String
+        depth = 0
+        start = 0
+        s.each_char_with_index do |ch, i|
+          depth += 1 if ch == '('
+          depth -= 1 if ch == ')' && depth > 0
+          if ch == ',' && depth == 0
+            parts << s[start...i]
+            start = i + 1
+          end
+        end
+        parts << s[start..]
+        parts
+      end
+
       private def type_has_decidable_eq?(lt : LeanType) : Bool
         case lt.kind
         when LeanTypeKind::Bool, LeanTypeKind::BitVec, LeanTypeKind::LeanInt,
@@ -655,8 +726,10 @@ module CrystalVerifier::Backend
           true
         when LeanTypeKind::BytesView
           false
-        when LeanTypeKind::Option
+        when LeanTypeKind::Option, LeanTypeKind::List
           type_has_decidable_eq?(lt.inner.not_nil!)
+        when LeanTypeKind::AssocList
+          type_has_decidable_eq?(lt.inner.not_nil!) && type_has_decidable_eq?(lt.val_type.not_nil!)
         when LeanTypeKind::UserType
           @emitted_types[lt.crystal_name]?.try(&.has_decidable_eq?) || false
         else
@@ -670,8 +743,10 @@ module CrystalVerifier::Backend
           true
         when LeanTypeKind::CrystalString, LeanTypeKind::BytesView
           false
-        when LeanTypeKind::Option
+        when LeanTypeKind::Option, LeanTypeKind::List
           type_has_repr?(lt.inner.not_nil!)
+        when LeanTypeKind::AssocList
+          type_has_repr?(lt.inner.not_nil!) && type_has_repr?(lt.val_type.not_nil!)
         when LeanTypeKind::UserType
           @emitted_types[lt.crystal_name]?.try(&.has_repr?) || false
         else
@@ -1478,6 +1553,53 @@ module CrystalVerifier::Backend
           recv = lower_expr(t, env, nil)
         elsif @is_instance && (self_type = env["self"]?)
           recv = LoweredExpr.new("self", self_type)
+        end
+
+        # Built-in pure Array/Slice (List) and Hash (AssocList) methods
+        if recv && recv.type.list?
+          elem_t = recv.type.inner.not_nil!
+          if expr.args.empty?
+            case name
+            when "size"
+              return LoweredExpr.new("(BitVec.ofNat 32 #{recv.code}.length)", LeanType.bitvec(32, true))
+            when "empty?"
+              return LoweredExpr.new("(#{recv.code}.isEmpty)", LeanType.bool)
+            when "first?"
+              return LoweredExpr.new("(#{recv.code}.head?)", LeanType.option(elem_t))
+            when "last?"
+              return LoweredExpr.new("(#{recv.code}.getLast?)", LeanType.option(elem_t))
+            when "reverse"
+              return LoweredExpr.new("(#{recv.code}.reverse)", recv.type)
+            end
+          elsif expr.args.size == 1 && name == "includes?"
+            arg = lower_expr(expr.args[0], env, elem_t)
+            return LoweredExpr.new("(#{recv.code}.any (fun x => x == #{arg.code}))", LeanType.bool)
+          end
+        end
+
+        if recv && recv.type.assoc_list?
+          key_t = recv.type.inner.not_nil!
+          val_t = recv.type.val_type.not_nil!
+          if expr.args.empty?
+            case name
+            when "size"
+              return LoweredExpr.new("(BitVec.ofNat 32 #{recv.code}.length)", LeanType.bitvec(32, true))
+            when "empty?"
+              return LoweredExpr.new("(#{recv.code}.isEmpty)", LeanType.bool)
+            when "keys"
+              return LoweredExpr.new("(#{recv.code}.map Prod.fst)", LeanType.list(key_t))
+            when "values"
+              return LoweredExpr.new("(#{recv.code}.map Prod.snd)", LeanType.list(val_t))
+            end
+          elsif expr.args.size == 1
+            arg = lower_expr(expr.args[0], env, key_t)
+            case name
+            when "has_key?"
+              return LoweredExpr.new("(#{recv.code}.any (fun p => p.1 == #{arg.code}))", LeanType.bool)
+            when "[]?"
+              return LoweredExpr.new("((#{recv.code}.find? (fun p => p.1 == #{arg.code})).map Prod.snd)", LeanType.option(val_t))
+            end
+          end
         end
 
         # Built-in zero-arg predicates
