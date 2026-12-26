@@ -40,6 +40,25 @@ elab_rules : tactic
       else
         throwError "crystal_vc: failed to discharge verification condition"
 
+/-- Ergonomic tactic for checked-arithmetic, clamping, and BitVec bounds goals.
+    Unfolds `CrystalVerifier` checked helpers and delegates to `omega` / `bv_decide` / `simp`. -/
+syntax (name := crystalBvArith) "crystal_bv_arith" : tactic
+
+elab_rules : tactic
+  | `(tactic| crystal_bv_arith) => do
+    let s0 ← saveState
+    try
+      evalTactic (← `(tactic|
+        simp only [CrystalVerifier.addSignedChecked, CrystalVerifier.subSignedChecked,
+                   CrystalVerifier.mulSignedChecked, CrystalVerifier.checkedSigned,
+                   CrystalVerifier.checkedUnsigned, CrystalVerifier.crystalClamp,
+                   CrystalVerifier.signedMin, CrystalVerifier.signedMax,
+                   CrystalVerifier.unsignedMax]))
+    catch _ =>
+      restoreState s0
+    if (← getGoals).isEmpty then return
+    evalTactic (← `(tactic| first | trivial | simp | omega | bv_decide | decide))
+
 namespace CrystalVerifier
 
 /-- Smoke VC theorem 1: adding zero to a 32-bit BitVec is the identity. -/

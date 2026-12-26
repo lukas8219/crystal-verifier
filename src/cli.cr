@@ -5,6 +5,13 @@ require "./frontend/subset_gate"
 require "./conformance/runner"
 require "./backend/vcgen"
 require "./backend/lean_emitter"
+require "./backend/report_formatter"
+require "./backend/contract_parser"
+require "./backend/proof_scaffolder"
+require "./backend/repro_generator"
+require "./conformance/diff_tester"
+require "./frontend/cir_cache"
+require "./analysis/boundary_taint"
 require "./analysis/escape_analyzer"
 require "./analysis/mt_auditor"
 require "./analysis/monitor_analyzer"
@@ -32,14 +39,24 @@ module CrystalVerifier::CLI
       run_sweep(rest)
     when "drift"
       run_drift(rest)
+    when "verify"
+      run_verify(rest)
+    when "scaffold"
+      run_scaffold(rest)
+    when "repro"
+      run_repro(rest)
+    when "diff-test"
+      run_diff_test(rest)
     when "gen-confinement-overlay"
       run_gen_confinement_overlay(rest)
+    when "gen-contract-overlay"
+      run_gen_contract_overlay(rest)
     when "emit-lean"
       run_emit_lean(rest)
     when "conformance"
       run_conformance(rest)
     when "version", "--version", "-v"
-      puts "crystal-verifier 0.1.0 (crystal #{Crystal::VERSION})"
+      puts "crystal-verifier 0.2.0 (crystal #{Crystal::VERSION})"
       0
     else
       STDERR.puts "Unknown command: #{cmd}"
@@ -52,15 +69,34 @@ module CrystalVerifier::CLI
     puts <<-USAGE
       Usage:
         crystal-verifier init [dir] [--name <name>] [--entrypoint <file.cr>] [--targets <a,b>] [--shared-roots <a,b>] [--force]
-        crystal-verifier extract [entrypoint.cr] [--manifest <file.toml>] [--crystal-path <path>] [--output <out.cir.json>]
-        crystal-verifier check [entrypoint.cr] [--manifest <file.toml>] [--slice <name>] [--git-diff <ref>] [--crystal-path <path>] [--output <report.json>]
-        crystal-verifier sweep [entrypoint.cr] [--manifest <file.toml>] [--baseline <file.json>] [--update-baseline] [--git-diff <ref>] [--changed-files <csv>] [--crystal-path <path>] [--output <report.json>]
-        crystal-verifier drift [entrypoint.cr] --manifest <file.toml> [--lock <drift.lock>] [--update | --check] [--crystal-path <path>] [--output <report.json>]
+        crystal-verifier verify [--manifest <file.toml>] [--diff <ref>] [--force-lean] [--format <human|agent|json|sarif>] [--no-cache]
+        crystal-verifier extract [entrypoint.cr] [--manifest <file.toml>] [--no-cache] [--crystal-path <path>] [--output <out.cir.json>]
+        crystal-verifier check [entrypoint.cr] [--manifest <file.toml>] [--slice <name>] [--git-diff <ref>] [--only-external] [--baseline <file.json>] [--update-baseline] [--format <human|agent|json|sarif>] [--no-cache] [--crystal-path <path>] [--output <report.json>]
+        crystal-verifier sweep [entrypoint.cr] [--manifest <file.toml>] [--baseline <file.json>] [--update-baseline] [--git-diff <ref>] [--changed-files <csv>] [--no-cache] [--crystal-path <path>] [--output <report.json>]
+        crystal-verifier drift [entrypoint.cr] [--manifest <file.toml>] [--lock <drift.lock>] [--update | --check] [--no-cache] [--crystal-path <path>] [--output <report.json>]
+        crystal-verifier scaffold --slice <name> [--fn <Type#method>] [--theorem <name>] [--out <file.lean>] [--check-goals] [--manifest <file.toml>]
+        crystal-verifier repro --report <check.json> [--vc <vc_id>] [--entrypoint <file.cr>] [--out <spec.cr>] [--run]
+        crystal-verifier diff-test [--traces <file.jsonl>] [--builtin-prefetch] [--seed <N>] [--steps <K>] [--traces-out <out.jsonl>] [--driver-out <spec.cr>]
         crystal-verifier gen-confinement-overlay -m <file.toml> -o <out.cr> [--crystal-path <path>]
-        crystal-verifier emit-lean [entrypoint.cr] -m <file.toml> [--slice <name>] [--namespace <Name>] [--crystal-path <path>] [-o <out.lean>]
+        crystal-verifier gen-contract-overlay -m <file.toml> -o <out.cr> [--crystal-path <path>]
+        crystal-verifier emit-lean [entrypoint.cr] [-m <file.toml>] [--slice <name>] [--namespace <Name>] [--no-cache] [--crystal-path <path>] [-o <out.lean>]
         crystal-verifier conformance [--all] [--fuzz <N>]
         crystal-verifier version
       USAGE
+  end
+
+  private def self.discover_manifest(start_dir : String = Dir.current) : String?
+    dir = File.expand_path(start_dir)
+    loop do
+      ["formal/verifier.toml", "verifier.toml", "formal/verifier.json", "verifier.json"].each do |rel|
+        candidate = File.join(dir, rel)
+        return candidate if File.exists?(candidate)
+      end
+      parent = File.dirname(dir)
+      break if parent == dir
+      dir = parent
+    end
+    nil
   end
 
   private def self.infer_repo_dir(manifest_path : String?, entrypoint : String) : String
@@ -186,12 +222,39 @@ module CrystalVerifier::CLI
     end
   end
 
+  private def self.load_cir_cached(
+    entrypoint : String,
+    repo_dir : String,
+    manifest : CrystalVerifier::Frontend::Manifest?,
+    manifest_path : String?,
+    crystal_path : String?,
+    flags : Array(String),
+    use_cache : Bool = true,
+  ) : CIR::Module
+    manifest_content = manifest_path && File.exists?(manifest_path) ? File.read(manifest_path) : (manifest.try(&.to_json) || "")
+    key = use_cache ? CrystalVerifier::Frontend::CirCache.compute_key(entrypoint, repo_dir, manifest_content, flags) : ""
+    if use_cache
+      if cached = CrystalVerifier::Frontend::CirCache.load(repo_dir, key)
+        return cached
+      end
+    end
+    analysis = CrystalVerifier::Frontend.analyze_closed_world(entrypoint, crystal_path: crystal_path, flags: flags)
+    mod = CrystalVerifier::Frontend::CirDumper.new(analysis, manifest: manifest).dump
+    CrystalVerifier::Frontend::CirCache.save(repo_dir, key, mod) if use_cache
+    mod
+  end
+
   private def self.run_check(args : Array(String)) : Int32
     output_path : String? = nil
     manifest_path : String? = nil
     slice_name : String? = nil
     git_diff_ref : String? = nil
+    baseline_arg : String? = nil
+    update_baseline = false
+    only_external = false
+    use_cache = true
     crystal_path : String? = nil
+    format_mode = "human"
     flags = [] of String
     remaining = [] of String
 
@@ -200,9 +263,18 @@ module CrystalVerifier::CLI
       p.on("-m PATH", "--manifest=PATH", "Target manifest (TOML/JSON)") { |v| manifest_path = v }
       p.on("--slice=NAME", "Verify only the named [slices] entry from manifest") { |v| slice_name = v }
       p.on("--git-diff=REF", "Filter reported gaps to files changed vs git ref") { |v| git_diff_ref = v }
+      p.on("--baseline=PATH", "VC baseline JSON file for regression ratchet") { |v| baseline_arg = v }
+      p.on("--update-baseline", "Write current VC gaps to baseline JSON") { update_baseline = true }
+      p.on("--only-external", "Only report Tier A (external boundary) gaps") { only_external = true }
+      p.on("--no-cache", "Bypass .formal-cache/ CIR cache") { use_cache = false }
+      p.on("--format=MODE", "Output format: human, agent, json, sarif") { |v| format_mode = v }
       p.on("--crystal-path=PATH", "Override CRYSTAL_PATH") { |v| crystal_path = v }
       p.on("-D FLAG", "Pass compile flag to Crystal::Compiler") { |v| flags << v }
       p.unknown_args { |before, after| remaining = before + after }
+    end
+
+    if manifest_path.nil? && remaining.empty?
+      manifest_path = discover_manifest
     end
 
     manifest = manifest_path ? CrystalVerifier::Frontend::Manifest.load(manifest_path.not_nil!) : nil
@@ -221,9 +293,14 @@ module CrystalVerifier::CLI
     end
 
     repo_dir = infer_repo_dir(manifest_path, entrypoint)
-    analysis = CrystalVerifier::Frontend.analyze_closed_world(entrypoint, crystal_path: crystal_path, flags: flags)
-    mod = CrystalVerifier::Frontend::CirDumper.new(analysis, manifest: manifest).dump
-    obligations = CrystalVerifier::Backend::VCGen.generate(mod)
+    mod = load_cir_cached(entrypoint, repo_dir, manifest, manifest_path, crystal_path, flags, use_cache: use_cache)
+
+    extra_facts = CrystalVerifier::Backend::ContractParser.build_extra_facts(mod, manifest)
+    obligations = CrystalVerifier::Backend::VCGen.generate(mod, extra_facts_by_fn: extra_facts)
+    obligations.concat(CrystalVerifier::Backend::ContractParser.generate_callsite_obligations(mod, manifest))
+    taint = CrystalVerifier::Analysis::BoundaryTaint.analyze(mod, manifest)
+    CrystalVerifier::Analysis::BoundaryTaint.annotate!(obligations, taint)
+
     emitted = CrystalVerifier::Backend::LeanEmitter.emit(mod, obligations)
 
     tmp_lean = File.tempname("cv_check_", ".lean")
@@ -234,20 +311,52 @@ module CrystalVerifier::CLI
       File.delete(tmp_lean) if File.exists?(tmp_lean)
     end
 
-    gaps = report.gaps
-    if cf = parse_changed_files(git_diff_ref, nil, repo_dir)
+    gaps = CrystalVerifier::Analysis::BoundaryTaint.sort_gaps(report.gaps)
+    gaps = gaps.select { |g| g.tier == "A_external" } if only_external
+    changed_files = parse_changed_files(git_diff_ref, nil, repo_dir)
+    if cf = changed_files
       gaps = gaps.select do |g|
         norm = CrystalVerifier::Lifecycle::BaselineDiff.normalize_path(g.file, repo_dir)
         cf.includes?(norm)
       end
     end
 
+    raw_baseline = baseline_arg || (update_baseline ? manifest.try(&.vc_baseline) : nil)
+    exit_code = gaps.empty? ? 0 : 1
+
+    if update_baseline
+      unless raw_baseline
+        STDERR.puts "Error: --update-baseline requires --baseline or manifest 'vc_baseline'"
+        return 1
+      end
+      bpath = resolve_project_file(raw_baseline, manifest_path, repo_dir, prefer_existing: false)
+      entries = gaps.map { |g| {g.op, g.file, g.vc_signature.empty? ? g.vc_id : g.vc_signature} }
+      saved = CrystalVerifier::Lifecycle::VCBaselineDiff.save(bpath, entries, root_dir: repo_dir)
+      puts "Updated VC baseline #{bpath} (#{saved.entries.size} entries)"
+      exit_code = 0
+    elsif raw_baseline
+      bpath = resolve_project_file(raw_baseline, manifest_path, repo_dir, prefer_existing: true)
+      if File.exists?(bpath)
+        tuples = gaps.map { |g| {g.op, g.file, g.vc_signature.empty? ? g.vc_id : g.vc_signature, g.line, g.column} }
+        dr = CrystalVerifier::Lifecycle::VCBaselineDiff.diff(tuples, bpath, root_dir: repo_dir, changed_files: changed_files)
+        if dr.clean?
+          puts "VC baseline ratchet PASS: 0 new gaps (unchanged=#{dr.unchanged_count}, resolved=#{dr.resolved_count})"
+          exit_code = 0
+        else
+          STDERR.puts "VC baseline ratchet FAIL: #{dr.new_findings.size} new gap(s) (unchanged=#{dr.unchanged_count}, resolved=#{dr.resolved_count})"
+          exit_code = 1
+        end
+      end
+    end
+
     if out_file = output_path
       Dir.mkdir_p(File.dirname(out_file))
-      File.write(out_file, report.to_pretty_json + "\n")
+      out_body = CrystalVerifier::Backend::ReportFormatter.format(report, gaps, mode: format_mode == "human" ? "json" : format_mode, repo_dir: repo_dir)
+      File.write(out_file, out_body + "\n")
     end
-    puts "Checked #{obligations.size} VCs (code=#{emitted.code_lines}, proof=#{emitted.proof_lines}, ratio=#{emitted.ratio.round(2)}:1, gaps=#{gaps.size})"
-    gaps.empty? ? 0 : 1
+
+    puts CrystalVerifier::Backend::ReportFormatter.format(report, gaps, mode: format_mode, repo_dir: repo_dir)
+    exit_code
   end
 
   private def self.run_sweep(args : Array(String)) : Int32
@@ -257,6 +366,7 @@ module CrystalVerifier::CLI
     update_baseline = false
     git_diff_ref : String? = nil
     changed_csv : String? = nil
+    use_cache = true
     crystal_path : String? = nil
     flags = [] of String
     remaining = [] of String
@@ -268,9 +378,14 @@ module CrystalVerifier::CLI
       p.on("--update-baseline", "Write current diagnostics to baseline JSON") { update_baseline = true }
       p.on("--git-diff=REF", "Only fail on new findings in files changed vs git ref") { |v| git_diff_ref = v }
       p.on("--changed-files=CSV", "Only fail on new findings in comma-separated files") { |v| changed_csv = v }
+      p.on("--no-cache", "Bypass .formal-cache/ CIR cache") { use_cache = false }
       p.on("--crystal-path=PATH", "Override CRYSTAL_PATH") { |v| crystal_path = v }
       p.on("-D FLAG", "Pass compile flag to Crystal::Compiler") { |v| flags << v }
       p.unknown_args { |before, after| remaining = before + after }
+    end
+
+    if manifest_path.nil? && remaining.empty?
+      manifest_path = discover_manifest
     end
 
     manifest = manifest_path ? CrystalVerifier::Frontend::Manifest.load(manifest_path.not_nil!) : nil
@@ -281,8 +396,7 @@ module CrystalVerifier::CLI
     end
 
     repo_dir = infer_repo_dir(manifest_path, entrypoint)
-    analysis = CrystalVerifier::Frontend.analyze_closed_world(entrypoint, crystal_path: crystal_path, flags: flags)
-    mod = CrystalVerifier::Frontend::CirDumper.new(analysis, manifest: manifest).dump
+    mod = load_cir_cached(entrypoint, repo_dir, manifest, manifest_path, crystal_path, flags, use_cache: use_cache)
 
     extra_roots = manifest ? manifest.shared_roots : [] of String
     use_defaults = manifest ? manifest.shared_roots.empty? : true
@@ -360,6 +474,7 @@ module CrystalVerifier::CLI
     lock_arg : String? = nil
     do_update = false
     do_check = false
+    use_cache = true
     crystal_path : String? = nil
     flags = [] of String
     remaining = [] of String
@@ -370,11 +485,15 @@ module CrystalVerifier::CLI
       p.on("--lock=PATH", "Path to drift.lock JSON file") { |v| lock_arg = v }
       p.on("--update", "Write updated slice drift hashes to lockfile") { do_update = true }
       p.on("--check", "Compare slice drift hashes against lockfile (exit 2 on drift)") { do_check = true }
+      p.on("--no-cache", "Bypass .formal-cache/ CIR cache") { use_cache = false }
       p.on("--crystal-path=PATH", "Override CRYSTAL_PATH") { |v| crystal_path = v }
       p.on("-D FLAG", "Pass compile flag to Crystal::Compiler") { |v| flags << v }
       p.unknown_args { |before, after| remaining = before + after }
     end
 
+    if manifest_path.nil? && remaining.empty?
+      manifest_path = discover_manifest
+    end
     unless manifest_path
       STDERR.puts "Error: drift requires --manifest <file.toml>"
       return 1
@@ -400,6 +519,7 @@ module CrystalVerifier::CLI
     lock_path = resolve_project_file(raw_lock, manifest_path, repo_dir, prefer_existing: !do_update)
 
     # Single semantic pass shared across all slices.
+    _ = use_cache
     analysis = CrystalVerifier::Frontend.analyze_closed_world(entrypoint, crystal_path: crystal_path, flags: flags)
     actual_slices = {} of String => CrystalVerifier::Lifecycle::SliceLockEntry
     manifest.slices.keys.sort.each do |slice_name|
@@ -453,6 +573,7 @@ module CrystalVerifier::CLI
   private def self.run_extract(args : Array(String)) : Int32
     output_path : String? = nil
     manifest_path : String? = nil
+    use_cache = true
     crystal_path : String? = nil
     flags = [] of String
     remaining = [] of String
@@ -460,11 +581,15 @@ module CrystalVerifier::CLI
     OptionParser.parse(args) do |p|
       p.on("-o PATH", "--output=PATH", "Output CIR JSON path") { |v| output_path = v }
       p.on("-m PATH", "--manifest=PATH", "Target manifest (TOML/JSON)") { |v| manifest_path = v }
+      p.on("--no-cache", "Bypass .formal-cache/ CIR cache") { use_cache = false }
       p.on("--crystal-path=PATH", "Override CRYSTAL_PATH") { |v| crystal_path = v }
       p.on("-D FLAG", "Pass compile flag to Crystal::Compiler") { |v| flags << v }
       p.unknown_args { |before, after| remaining = before + after }
     end
 
+    if manifest_path.nil? && remaining.empty?
+      manifest_path = discover_manifest
+    end
     manifest = manifest_path ? CrystalVerifier::Frontend::Manifest.load(manifest_path.not_nil!) : nil
     entrypoint = resolve_entrypoint(manifest, manifest_path, remaining)
     unless entrypoint
@@ -472,9 +597,8 @@ module CrystalVerifier::CLI
       return 1
     end
 
-    analysis = CrystalVerifier::Frontend.analyze_closed_world(entrypoint, crystal_path: crystal_path, flags: flags)
-    dumper = CrystalVerifier::Frontend::CirDumper.new(analysis, manifest: manifest)
-    mod = dumper.dump
+    repo_dir = infer_repo_dir(manifest_path, entrypoint)
+    mod = load_cir_cached(entrypoint, repo_dir, manifest, manifest_path, crystal_path, flags, use_cache: use_cache)
     json = mod.to_pretty_json
 
     if out_file = output_path
@@ -533,6 +657,7 @@ module CrystalVerifier::CLI
     manifest_path : String? = nil
     slice_name : String? = nil
     namespace : String? = nil
+    use_cache = true
     crystal_path : String? = nil
     flags = [] of String
     remaining = [] of String
@@ -542,11 +667,15 @@ module CrystalVerifier::CLI
       p.on("-m PATH", "--manifest=PATH", "Target manifest (TOML/JSON)") { |v| manifest_path = v }
       p.on("--slice=NAME", "Emit only the named [slices] entry from manifest") { |v| slice_name = v }
       p.on("--namespace=NAME", "Lean 4 namespace for emitted definitions") { |v| namespace = v }
+      p.on("--no-cache", "Bypass .formal-cache/ CIR cache") { use_cache = false }
       p.on("--crystal-path=PATH", "Override CRYSTAL_PATH") { |v| crystal_path = v }
       p.on("-D FLAG", "Pass compile flag to Crystal::Compiler") { |v| flags << v }
       p.unknown_args { |before, after| remaining = before + after }
     end
 
+    if manifest_path.nil? && remaining.empty?
+      manifest_path = discover_manifest
+    end
     manifest = manifest_path ? CrystalVerifier::Frontend::Manifest.load(manifest_path.not_nil!) : nil
     if sn = slice_name
       unless manifest
@@ -562,8 +691,8 @@ module CrystalVerifier::CLI
       return 1
     end
 
-    analysis = CrystalVerifier::Frontend.analyze_closed_world(entrypoint, crystal_path: crystal_path, flags: flags)
-    mod = CrystalVerifier::Frontend::CirDumper.new(analysis, manifest: manifest).dump
+    repo_dir = infer_repo_dir(manifest_path, entrypoint)
+    mod = load_cir_cached(entrypoint, repo_dir, manifest, manifest_path, crystal_path, flags, use_cache: use_cache)
     result = CrystalVerifier::Backend::LeanEmitter.emit_pure_module(mod, namespace: namespace)
 
     if out_file = output_path
@@ -573,6 +702,306 @@ module CrystalVerifier::CLI
     else
       puts result.source
     end
+    0
+  end
+
+  private def self.run_verify(args : Array(String)) : Int32
+    manifest_path : String? = nil
+    diff_ref : String? = nil
+    force_lean = false
+    use_cache = true
+    format_mode = "human"
+    crystal_path : String? = nil
+    flags = [] of String
+
+    OptionParser.parse(args) do |p|
+      p.on("-m PATH", "--manifest=PATH", "Target manifest (TOML/JSON)") { |v| manifest_path = v }
+      p.on("--diff=REF", "Only fail on new findings in files changed vs git ref") { |v| diff_ref = v }
+      p.on("--force-lean", "Force Lean workspace build and axiom audit") { force_lean = true }
+      p.on("--no-cache", "Bypass .formal-cache/ CIR cache") { use_cache = false }
+      p.on("--format=MODE", "Output format: human, agent, json, sarif") { |v| format_mode = v }
+      p.on("--crystal-path=PATH", "Override CRYSTAL_PATH") { |v| crystal_path = v }
+      p.on("-D FLAG", "Pass compile flag to Crystal::Compiler") { |v| flags << v }
+    end
+
+    manifest_path ||= discover_manifest
+    unless mp = manifest_path
+      STDERR.puts "Error: verify could not find formal/verifier.toml (use -m <file>)"
+      return 1
+    end
+    manifest = CrystalVerifier::Frontend::Manifest.load(mp)
+    entrypoint = resolve_entrypoint(manifest, mp, [] of String)
+    unless ep = entrypoint
+      STDERR.puts "Error: manifest missing entrypoint"
+      return 1
+    end
+    repo_dir = infer_repo_dir(mp, ep)
+
+    # Single shared semantic pass / cache load
+    mod = load_cir_cached(ep, repo_dir, manifest, mp, crystal_path, flags, use_cache: use_cache)
+    changed = diff_ref ? parse_changed_files(diff_ref, nil, repo_dir) : nil
+    rc = 0
+
+    # 1. Sweep ratchet
+    extra_roots = manifest.shared_roots
+    use_defaults = extra_roots.empty?
+    mt_diags = CrystalVerifier::Analysis::MTAuditor.new(
+      mod,
+      extra_shared_roots: extra_roots,
+      use_default_shared_roots: use_defaults,
+      confined: manifest.confined,
+    ).audit
+    mon_diags = CrystalVerifier::Analysis::MonitorAnalyzer.audit(mod, manifest: manifest)
+    lock_diags = CrystalVerifier::Analysis::LockGraph.analyze(mod)
+    sg_diags = CrystalVerifier::Frontend::SubsetGate.check(mod)
+    all_diags = mod.diagnostics + mt_diags + mon_diags + lock_diags + sg_diags
+
+    if raw_b = manifest.baseline
+      bpath = resolve_project_file(raw_b, mp, repo_dir, prefer_existing: true)
+      if File.exists?(bpath)
+        dr = CrystalVerifier::Lifecycle::BaselineDiff.diff(all_diags, bpath, root_dir: repo_dir, changed_files: changed)
+        if dr.clean?
+          puts "[verify] sweep ratchet PASS (unchanged=#{dr.unchanged_count}, resolved=#{dr.resolved_count})"
+        else
+          STDERR.puts "[verify] sweep ratchet FAIL: #{dr.new_findings.size} new finding(s)"
+          rc = 1
+        end
+      end
+    end
+
+    # 2. Check VC ratchet if configured
+    if raw_vc = manifest.vc_baseline
+      vc_path = resolve_project_file(raw_vc, mp, repo_dir, prefer_existing: true)
+      if File.exists?(vc_path)
+        extra_facts = CrystalVerifier::Backend::ContractParser.build_extra_facts(mod, manifest)
+        obligations = CrystalVerifier::Backend::VCGen.generate(mod, extra_facts_by_fn: extra_facts)
+        taint = CrystalVerifier::Analysis::BoundaryTaint.analyze(mod, manifest)
+        CrystalVerifier::Analysis::BoundaryTaint.annotate!(obligations, taint)
+        emitted = CrystalVerifier::Backend::LeanEmitter.emit(mod, obligations)
+        tmp_lean = File.tempname("cv_verify_", ".lean")
+        begin
+          File.write(tmp_lean, emitted.source)
+          report = CrystalVerifier::Backend::VCGen.run_and_report(tmp_lean, obligations)
+        ensure
+          File.delete(tmp_lean) if File.exists?(tmp_lean)
+        end
+        tuples = report.gaps.map { |g| {g.op, g.file, g.vc_signature.empty? ? g.vc_id : g.vc_signature, g.line, g.column} }
+        vdr = CrystalVerifier::Lifecycle::VCBaselineDiff.diff(tuples, vc_path, root_dir: repo_dir, changed_files: changed)
+        if vdr.clean?
+          puts "[verify] VC ratchet PASS (unchanged=#{vdr.unchanged_count}, resolved=#{vdr.resolved_count})"
+        else
+          STDERR.puts "[verify] VC ratchet FAIL: #{vdr.new_findings.size} new gap(s)"
+          puts CrystalVerifier::Backend::ReportFormatter.format(report, report.gaps, mode: format_mode, repo_dir: repo_dir)
+          rc = 1
+        end
+      end
+    end
+
+    # 3. Lean build & axiom audit (when forced or formal/lean exists)
+    lean_dir = File.join(repo_dir, "formal", "lean")
+    if force_lean && Dir.exists?(lean_dir) && File.exists?(File.join(lean_dir, "lakefile.toml"))
+      home = ENV["HOME"]? || ""
+      current_path = ENV["PATH"]? || ""
+      elan_bin = File.join(home, ".elan", "bin")
+      path_env = current_path.includes?(elan_bin) ? current_path : "#{elan_bin}:#{current_path}"
+      st = Process.run("lake", ["build"], env: {"PATH" => path_env}, chdir: lean_dir, output: STDOUT, error: STDERR)
+      unless st.success?
+        STDERR.puts "[verify] lake build FAILED"
+        return 1
+      end
+      audit_script = File.expand_path("../scripts/audit_axioms.sh", __DIR__)
+      if File.exists?(audit_script)
+        ast = Process.run(audit_script, env: {"AUDIT_LEAN_DIR" => lean_dir, "PATH" => path_env}, output: STDOUT, error: STDERR)
+        unless ast.success?
+          STDERR.puts "[verify] audit_axioms.sh FAILED"
+          return 1
+        end
+      end
+    end
+
+    rc
+  end
+
+  private def self.run_scaffold(args : Array(String)) : Int32
+    slice_name : String? = nil
+    fn_id : String? = nil
+    theorem_name : String? = nil
+    out_file : String? = nil
+    manifest_path : String? = nil
+    check_goals = false
+    use_cache = true
+    crystal_path : String? = nil
+    flags = [] of String
+    remaining = [] of String
+
+    OptionParser.parse(args) do |p|
+      p.on("--slice=NAME", "Slice name to scaffold") { |v| slice_name = v }
+      p.on("--fn=ID", "Target function ID or method name") { |v| fn_id = v }
+      p.on("--theorem=NAME", "Theorem name") { |v| theorem_name = v }
+      p.on("-o PATH", "--out=PATH", "Output Lean file path") { |v| out_file = v }
+      p.on("-m PATH", "--manifest=PATH", "Target manifest (TOML/JSON)") { |v| manifest_path = v }
+      p.on("--check-goals", "Run lake env lean and print open goals") { check_goals = true }
+      p.on("--no-cache", "Bypass .formal-cache/ CIR cache") { use_cache = false }
+      p.on("--crystal-path=PATH", "Override CRYSTAL_PATH") { |v| crystal_path = v }
+      p.on("-D FLAG", "Pass compile flag to Crystal::Compiler") { |v| flags << v }
+      p.unknown_args { |before, after| remaining = before + after }
+    end
+
+    unless sn = slice_name
+      STDERR.puts "Error: scaffold requires --slice <name>"
+      return 1
+    end
+    manifest_path ||= discover_manifest if remaining.empty?
+    manifest = manifest_path ? CrystalVerifier::Frontend::Manifest.load(manifest_path.not_nil!) : nil
+    target_manifest = if manifest && manifest.slices.has_key?(sn)
+                        manifest.for_slice(sn)
+                      else
+                        manifest
+                      end
+    entrypoint = resolve_entrypoint(target_manifest, manifest_path, remaining)
+    unless ep = entrypoint
+      STDERR.puts "Error: missing entrypoint .cr path"
+      return 1
+    end
+    repo_dir = infer_repo_dir(manifest_path, ep)
+    mod = load_cir_cached(ep, repo_dir, target_manifest, manifest_path, crystal_path, flags, use_cache: use_cache)
+    lean_out = if of = out_file
+                 of
+               else
+                 File.join(repo_dir, "formal", "lean", "#{CrystalVerifier::Backend::ValueLowering.sanitize_ident(sn).capitalize}Proofs.lean")
+               end
+    lean_dir = File.join(repo_dir, "formal", "lean")
+    res = CrystalVerifier::Backend::ProofScaffolder.scaffold(
+      mod,
+      slice_name: sn,
+      out_file: lean_out,
+      fn_id: fn_id,
+      theorem_name: theorem_name,
+      check_goals: check_goals,
+      lean_dir: Dir.exists?(lean_dir) ? lean_dir : nil,
+    )
+    puts "Scaffolded #{res.lean_file} (theorem=#{res.theorem_name}, pure_emitter=#{res.used_pure_emitter})"
+    if goals = res.open_goals
+      puts "Goals: #{goals}"
+    end
+    0
+  end
+
+  private def self.run_repro(args : Array(String)) : Int32
+    report_path : String? = nil
+    vc_id : String? = nil
+    entrypoint : String? = nil
+    out_file : String? = nil
+    do_run = false
+    crystal_path : String? = nil
+
+    OptionParser.parse(args) do |p|
+      p.on("--report=PATH", "Path to check JSON/agent report") { |v| report_path = v }
+      p.on("--vc=ID", "Specific vc_id to reproduce") { |v| vc_id = v }
+      p.on("--entrypoint=PATH", "Source entrypoint .cr file") { |v| entrypoint = v }
+      p.on("-o PATH", "--out=PATH", "Write reproducer Crystal file") { |v| out_file = v }
+      p.on("--run", "Execute generated reproducers") { do_run = true }
+      p.on("--crystal-path=PATH", "Override CRYSTAL_PATH") { |v| crystal_path = v }
+    end
+
+    unless rp = report_path
+      STDERR.puts "Error: repro requires --report <check.json>"
+      return 1
+    end
+    report = CrystalVerifier::Backend::VCGen::GapReport.from_json(File.read(rp))
+    gaps = vc_id ? report.gaps.select { |g| g.vc_id == vc_id } : report.gaps
+    ep = if e = entrypoint
+           e
+         else
+           ""
+         end
+    outcomes = gaps.map do |g|
+      CrystalVerifier::Backend::ReproGenerator.evaluate(ep, g, nil, run: do_run, crystal_path: crystal_path)
+    end
+    if ofile = out_file
+      Dir.mkdir_p(File.dirname(ofile))
+      File.write(ofile, outcomes.map(&.repro_code).join("\n\n") + "\n")
+    end
+    puts outcomes.to_pretty_json
+    0
+  end
+
+  private def self.run_diff_test(args : Array(String)) : Int32
+    traces_path : String? = nil
+    traces_out : String? = nil
+    driver_out : String? = nil
+    builtin_prefetch = false
+    seed = 42_u64
+    steps = 100
+
+    OptionParser.parse(args) do |p|
+      p.on("--traces=PATH", "Input JSONL trace file") { |v| traces_path = v }
+      p.on("--traces-out=PATH", "Write generated JSONL trace file") { |v| traces_out = v }
+      p.on("--driver-out=PATH", "Write Crystal spec driver") { |v| driver_out = v }
+      p.on("--builtin-prefetch", "Generate traces from built-in prefetch state machine") { builtin_prefetch = true }
+      p.on("--seed=N", "PRNG seed") { |v| seed = v.to_u64 }
+      p.on("--steps=K", "Number of steps") { |v| steps = v.to_i32 }
+    end
+
+    traces = if builtin_prefetch || traces_path.nil?
+               CrystalVerifier::Conformance::DiffTester.generate_prefetch_traces(prefetch: 3, steps: steps, seed: seed)
+             else
+               CrystalVerifier::Conformance::DiffTester.load_traces(traces_path.not_nil!)
+             end
+
+    effective_traces = if to = traces_out
+                         to
+                       elsif tp = traces_path
+                         tp
+                       else
+                         "tmp/diff_traces.jsonl"
+                       end
+    if tout = traces_out
+      CrystalVerifier::Conformance::DiffTester.save_traces(tout, traces)
+      puts "Wrote #{traces.size} trace step(s) to #{tout}"
+    end
+    if dout = driver_out
+      Dir.mkdir_p(File.dirname(dout))
+      File.write(dout, CrystalVerifier::Conformance::DiffTester.generate_crystal_driver(effective_traces))
+      puts "Wrote differential driver to #{dout}"
+    end
+    0
+  end
+
+  private def self.run_gen_contract_overlay(args : Array(String)) : Int32
+    output_path : String? = nil
+    manifest_path : String? = nil
+    use_cache = true
+    crystal_path : String? = nil
+    flags = [] of String
+    remaining = [] of String
+
+    OptionParser.parse(args) do |p|
+      p.on("-o PATH", "--output=PATH", "Output Crystal overlay path") { |v| output_path = v }
+      p.on("-m PATH", "--manifest=PATH", "Target manifest (TOML/JSON)") { |v| manifest_path = v }
+      p.on("--no-cache", "Bypass .formal-cache/ CIR cache") { use_cache = false }
+      p.on("--crystal-path=PATH", "Override CRYSTAL_PATH") { |v| crystal_path = v }
+      p.on("-D FLAG", "Pass compile flag to Crystal::Compiler") { |v| flags << v }
+      p.unknown_args { |before, after| remaining = before + after }
+    end
+
+    unless out_file = output_path
+      STDERR.puts "Error: gen-contract-overlay requires -o/--output <out.cr>"
+      return 1
+    end
+    manifest_path ||= discover_manifest if remaining.empty?
+    manifest = manifest_path ? CrystalVerifier::Frontend::Manifest.load(manifest_path.not_nil!) : nil
+    entrypoint = resolve_entrypoint(manifest, manifest_path, remaining)
+    unless ep = entrypoint
+      STDERR.puts "Error: missing entrypoint .cr path"
+      return 1
+    end
+    repo_dir = infer_repo_dir(manifest_path, ep)
+    mod = load_cir_cached(ep, repo_dir, manifest, manifest_path, crystal_path, flags, use_cache: use_cache)
+    overlay = CrystalVerifier::Backend::ContractParser.generate_overlay(mod, manifest)
+    Dir.mkdir_p(File.dirname(out_file))
+    File.write(out_file, overlay)
+    puts "Wrote contract overlay #{out_file}"
     0
   end
 end

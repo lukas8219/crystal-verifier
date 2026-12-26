@@ -1,5 +1,6 @@
 import CrystalPrelude.Basic
 import CrystalPrelude.Int
+import CrystalPrelude.ArithLemmas
 import CrystalPrelude.ValueTypes
 import CrystalPrelude.ControlFlow
 import CrystalPrelude.Bytes
