@@ -259,6 +259,7 @@ module CrystalVerifier::Frontend
       end
 
       span = type_span(type)
+      ancestors = collect_ancestors(type)
       @types[full_name] = CIR::TypeDef.new(
         name: full_name,
         kind: kind,
@@ -269,6 +270,7 @@ module CrystalVerifier::Frontend
         variants: variants,
         fields: fields,
         class_fields: class_fields.empty? ? nil : class_fields,
+        parents: ancestors.empty? ? nil : ancestors,
         invariants: invariants,
         annotations: ann_names,
       )
@@ -453,6 +455,11 @@ module CrystalVerifier::Frontend
       end
       span = span_from_node(d)
       fn_hash = Digest::SHA256.hexdigest("#{id}|#{ret_type}|#{params.map(&.type_name).join(",")}|#{d.body}")
+      vis = case d.visibility
+            when Crystal::Visibility::Private   then "private"
+            when Crystal::Visibility::Protected then "protected"
+            else                                     nil
+            end
 
       @functions[id] = CIR::Function.new(
         id: id,
@@ -466,7 +473,30 @@ module CrystalVerifier::Frontend
         body: body_stmts,
         span: span,
         drift_hash: fn_hash,
+        visibility: vis,
       )
+    end
+
+    private IGNORED_ANCESTORS = Set{"Object", "Reference", "Value", "Struct", "Class"}
+
+    private def collect_ancestors(type : Crystal::Type) : Array(String)
+      return [] of String unless type.is_a?(Crystal::ModuleType)
+      visited = Set(String).new
+      ancestors = Set(String).new
+      queue = [] of Crystal::Type
+      type.parents.try &.each { |p| queue << p }
+      while cur = queue.pop?
+        name = cur.to_s
+        next if visited.includes?(name)
+        visited << name
+        ancestors << name unless IGNORED_ANCESTORS.includes?(name)
+        if cur.is_a?(Crystal::ModuleType)
+          cur.parents.try &.each do |p|
+            queue << p unless visited.includes?(p.to_s)
+          end
+        end
+      end
+      ancestors.to_a.sort
     end
 
     private def lower_node_to_stmts(
@@ -1178,6 +1208,20 @@ module CrystalVerifier::Frontend
             span: span,
           )
         end
+      when Crystal::ProcLiteral
+        proc_env = type_env.dup
+        node.def.args.each do |arg|
+          arg_t = arg.type?.try(&.to_s) || arg.restriction.try(&.to_s) || "Unknown"
+          proc_env[arg.name] = arg_t unless arg_t.empty? || arg_t == "Unknown"
+        end
+        proc_stmts = lower_node_to_stmts(node.def.body, effects, calls, guarded_locks, proc_env, owner)
+        CIR::Expr.new(
+          kind: "proc_literal",
+          type_name: tname,
+          name: "proc",
+          inlined_block: proc_stmts.empty? ? nil : proc_stmts,
+          span: span,
+        )
       else
         CIR::Expr.new(
           kind: "unsupported",

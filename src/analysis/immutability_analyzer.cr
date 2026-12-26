@@ -98,11 +98,13 @@ module CrystalVerifier::Analysis
       getter effectively_immutable_ivars : Set(String)
       getter readonly_collections : Set(String)
       getter atomic_cow_types : Set(String)
+      getter init_only_helpers : Set(String)
 
       def initialize(
         @effectively_immutable_ivars = Set(String).new,
         @readonly_collections = Set(String).new,
         @atomic_cow_types = Set(String).new,
+        @init_only_helpers = Set(String).new,
       )
       end
 
@@ -132,12 +134,15 @@ module CrystalVerifier::Analysis
       immutable_ivars = Set(String).new
       readonly_cols = Set(String).new
       atomic_cow = Set(String).new
+      all_init_helpers = Set(String).new
       atomic_holders = collect_atomic_holders
 
       @mod.types.each do |td|
         next unless eligible_type?(td)
 
-        mutated_ivars = collect_mutated_ivars(td.name)
+        init_helpers = collect_init_only_helpers(td.name)
+        init_helpers.each { |hid| all_init_helpers << hid }
+        mutated_ivars = collect_mutated_ivars(td.name, init_helpers)
 
         td.fields.each do |field|
           norm = EscapeAnalyzer.normalize_ivar(field.name)
@@ -148,8 +153,8 @@ module CrystalVerifier::Analysis
 
             base = EscapeAnalyzer.base_type_name(field.type_name)
             if UNSAFE_COLLECTIONS.includes?(base)
-              getters = collect_collection_getters(td.name, norm)
-              unless collection_mutated_after_init?(td.name, norm, getters)
+              getters = collect_collection_getters(td.name, norm, init_helpers)
+              unless collection_mutated_after_init?(td.name, norm, getters, init_helpers)
                 readonly_cols << key
               end
             end
@@ -172,6 +177,7 @@ module CrystalVerifier::Analysis
         effectively_immutable_ivars: immutable_ivars,
         readonly_collections: readonly_cols,
         atomic_cow_types: atomic_cow,
+        init_only_helpers: all_init_helpers,
       )
     end
 
@@ -225,13 +231,156 @@ module CrystalVerifier::Analysis
       false
     end
 
-    private def collect_mutated_ivars(owner : String) : Set(String)
+    private def collect_init_only_helpers(owner : String) : Set(String)
+      helpers = Set(String).new
+      funcs = @funcs_by_owner[owner]?
+      return helpers unless funcs
+
+      inits = funcs.select { |fn| fn.name == "initialize" }
+      return helpers if inits.empty?
+      init_ids = inits.map(&.id).to_set
+
+      by_name = {} of String => Array(CIR::Function)
+      funcs.each do |fn|
+        (by_name[fn.name] ||= [] of CIR::Function) << fn
+      end
+
+      # Step 1: BFS self-call-reachable candidates from `initialize`.
+      candidates = Set(String).new
+      queue = inits.dup
+      while cur = queue.pop?
+        calls = collect_self_call_names(cur)
+        calls.each do |mname|
+          next unless targets = by_name[mname]?
+          targets.each do |t|
+            next if t.name == "initialize" || candidates.includes?(t.id)
+            next unless t.visibility.nil? || t.visibility == "private" || t.visibility == "protected"
+            next if fn_spawns_or_sends?(t)
+            candidates << t.id
+            queue << t
+          end
+        end
+      end
+      return helpers if candidates.empty?
+
+      # Step 2: Iteratively prune any candidate called from outside (inits | candidates).
+      changed = true
+      while changed
+        changed = false
+        allowed_callers = init_ids | candidates
+        removed = Set(String).new
+
+        @mod.functions.each do |caller_fn|
+          next if allowed_callers.includes?(caller_fn.id)
+          if caller_fn.owner == owner
+            collect_self_call_names(caller_fn).each do |mname|
+              next unless targets = by_name[mname]?
+              targets.each do |t|
+                removed << t.id if candidates.includes?(t.id)
+              end
+            end
+          end
+          collect_explicit_owner_calls(caller_fn, owner).each do |mname|
+            next unless targets = by_name[mname]?
+            targets.each do |t|
+              removed << t.id if candidates.includes?(t.id)
+            end
+          end
+        end
+
+        unless removed.empty?
+          removed.each { |rid| candidates.delete(rid) }
+          changed = true
+        end
+      end
+
+      candidates
+    end
+
+    private def collect_self_call_names(fn : CIR::Function) : Set(String)
+      names = Set(String).new
+      fn.body.each { |s| scan_self_calls_stmt(s, names) }
+      fn.calls.each do |c|
+        base = c.split('@', 2).first
+        if idx = base.rindex('#')
+          recv = base[0...idx]
+          names << base[(idx + 1)..] if recv == "self" || recv == fn.owner
+        elsif !base.includes?('.')
+          names << base
+        end
+      end
+      names
+    end
+
+    private def scan_self_calls_stmt(stmt : CIR::Stmt, names : Set(String)) : Nil
+      scan_self_calls_expr(stmt.cond.not_nil!, names) if stmt.cond
+      scan_self_calls_expr(stmt.expr.not_nil!, names) if stmt.expr
+      stmt.body.each { |s| scan_self_calls_stmt(s, names) }
+      stmt.else_body.each { |s| scan_self_calls_stmt(s, names) }
+      stmt.ensure_body.each { |s| scan_self_calls_stmt(s, names) }
+    end
+
+    private def scan_self_calls_expr(expr : CIR::Expr, names : Set(String)) : Nil
+      if expr.kind == "call" && (mname = expr.name) && !mname.empty?
+        tgt = expr.target
+        if tgt.nil? || (tgt.kind == "var" && tgt.name == "self")
+          names << mname
+        end
+      end
+      scan_self_calls_expr(expr.target.not_nil!, names) if expr.target
+      expr.args.each { |a| scan_self_calls_expr(a, names) }
+      if blk = expr.inlined_block
+        blk.each { |s| scan_self_calls_stmt(s, names) }
+      end
+    end
+
+    private def collect_explicit_owner_calls(fn : CIR::Function, owner : String) : Set(String)
+      names = Set(String).new
+      var_types = collect_var_types(fn)
+      fn.body.each { |s| scan_owner_calls_stmt(s, owner, var_types, names) }
+      fn.calls.each do |c|
+        base = c.split('@', 2).first
+        if idx = base.rindex('#')
+          recv = EscapeAnalyzer.base_type_name(base[0...idx].sub(/\.class\z/, ""))
+          names << base[(idx + 1)..] if recv == owner
+        elsif idx = base.rindex('.')
+          recv = EscapeAnalyzer.base_type_name(base[0...idx].sub(/\.class\z/, ""))
+          names << base[(idx + 1)..] if recv == owner
+        end
+      end
+      names
+    end
+
+    private def scan_owner_calls_stmt(stmt : CIR::Stmt, owner : String, var_types : Hash(String, String), names : Set(String)) : Nil
+      scan_owner_calls_expr(stmt.cond.not_nil!, owner, var_types, names) if stmt.cond
+      scan_owner_calls_expr(stmt.expr.not_nil!, owner, var_types, names) if stmt.expr
+      stmt.body.each { |s| scan_owner_calls_stmt(s, owner, var_types, names) }
+      stmt.else_body.each { |s| scan_owner_calls_stmt(s, owner, var_types, names) }
+      stmt.ensure_body.each { |s| scan_owner_calls_stmt(s, owner, var_types, names) }
+    end
+
+    private def scan_owner_calls_expr(expr : CIR::Expr, owner : String, var_types : Hash(String, String), names : Set(String)) : Nil
+      if expr.kind == "call" && (mname = expr.name) && !mname.empty?
+        if tgt = expr.target
+          tname = tgt.type_name.empty? || tgt.type_name == "Unknown" ? (tgt.name ? (var_types[tgt.name.not_nil!]? || tgt.name.not_nil!) : "") : tgt.type_name
+          base = EscapeAnalyzer.base_type_name(tname).sub(/\.class\z/, "")
+          names << mname if base == owner
+        end
+      end
+      scan_owner_calls_expr(expr.target.not_nil!, owner, var_types, names) if expr.target
+      expr.args.each { |a| scan_owner_calls_expr(a, owner, var_types, names) }
+      if blk = expr.inlined_block
+        blk.each { |s| scan_owner_calls_stmt(s, owner, var_types, names) }
+      end
+    end
+
+    private def collect_mutated_ivars(owner : String, init_helpers : Set(String) = Set(String).new) : Set(String)
       mutated = Set(String).new
       funcs = @funcs_by_owner[owner]?
       return mutated unless funcs
 
       funcs.each do |fn|
-        next if fn.name == "initialize"
+        next if fn.name == "initialize" || init_helpers.includes?(fn.id)
         collect_ivar_writes_stmts(fn.body, mutated)
       end
       mutated
@@ -277,12 +426,12 @@ module CrystalVerifier::Analysis
 
     # Fixed-point discovery of non-initialize methods on `owner` that may return
     # `norm_col` directly, through a local alias, or by forwarding another getter.
-    private def collect_collection_getters(owner : String, norm_col : String) : Set(String)
+    private def collect_collection_getters(owner : String, norm_col : String, init_helpers : Set(String) = Set(String).new) : Set(String)
       getters = Set(String).new
       funcs = @funcs_by_owner[owner]?
       return getters unless funcs
 
-      non_inits = funcs.reject { |fn| fn.name == "initialize" }
+      non_inits = funcs.reject { |fn| fn.name == "initialize" || init_helpers.includes?(fn.id) }
       changed = true
       while changed
         changed = false
@@ -400,13 +549,14 @@ module CrystalVerifier::Analysis
       owner : String,
       norm_col : String,
       getters : Set(String),
+      init_helpers : Set(String) = Set(String).new,
     ) : Bool
       # Check every non-initialize method of `owner`, and when getters expose
       # `@col`, also check every function outside `owner` (including other
       # types' `initialize` methods) for mutations through those getters.
       @mod.functions.each do |fn|
         if fn.owner == owner
-          next if fn.name == "initialize"
+          next if fn.name == "initialize" || init_helpers.includes?(fn.id)
         else
           next if getters.empty?
         end
@@ -777,7 +927,18 @@ module CrystalVerifier::Analysis
         non_nil = EscapeAnalyzer.unwrap_union_members(arg)
           .map { |m| m.strip.lstrip(':') }
           .reject { |m| m.empty? || m == "Nil" }
-        inners << non_nil.first if non_nil.size == 1
+        if non_nil.size == 1
+          elem = non_nil.first
+          if elem.starts_with?("Array(") && elem.ends_with?(')') && balanced_outer_call?(elem, "Array(".size - 1)
+            arr_arg = elem["Array(".size...-1].strip
+            arr_non_nil = EscapeAnalyzer.unwrap_union_members(arr_arg)
+              .map { |m| m.strip.lstrip(':') }
+              .reject { |m| m.empty? || m == "Nil" }
+            inners << arr_non_nil.first if arr_non_nil.size == 1
+          else
+            inners << elem
+          end
+        end
       end
       inners
     end

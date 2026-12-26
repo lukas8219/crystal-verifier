@@ -1,166 +1,131 @@
-# ST -> MT Corpus Benchmark Report
+# Teinaguard Corpus Benchmark Report (`P7` -> `P8` -> `P9/P10` -> `P11/P12`)
 
-Generated from live Crystal 1.22.3 sweeps using `./scripts/run_mt_corpus.sh --all` with zero modifications to external target repositories.
+Generated from live Crystal 1.22.3 + Lean 4 (`v4.16.0`) executions with zero modifications to `lean/`, `scripts/audit_axioms.sh`, or external target repositories (`tmp/corpus/<repo>`).
 
-- **Tool:** `crystal-verifier` (Teinaguard) with Blueprint A (Tricorder state-root witness clustering, `CanYield`-checked Crystal 1.22.3 fix recipes, line-insensitive SHA-256 baseline ratchet), Blueprint B (Swift 6 `SE-0414` region-based isolation), and Blueprint C (Meta RacerD `PreConcurrencyBoot` dominator filter, `ExecutionContext` scoping matrix, asymmetric lock-count Tier-1 promotion).
-- **Raw baseline (`--ablation-raw`):** `--no-cluster --no-region-decay --no-boot-filter --no-context-filter`, writing `benchmarks/raw/<repo>.jsonl`.
-- **Tuned mode:** all Blueprint A/B/C rules enabled, writing `benchmarks/tuned/<repo>.jsonl`.
-- **Witness path completeness:** `0` empty `"file"` fields across all `1,428` raw and `489` tuned findings (`expanded_location` unwraps `Crystal::VirtualFile` macro expansions).
+For the human review UI, AI-agent JSON/digest interface, persistent triage feedback memory, and scheduled daily CI workflow, see [`DAILY_CI_AND_AGENTS.md`](file:///home/antigravity/lukas8219/crystal-verifier/docs/DAILY_CI_AND_AGENTS.md).
 
 ## 1. Corpus Setup
 
-All 5 repositories were cloned locally under gitignored `tmp/corpus/<repo>` at pinned commit SHAs, installed via `shards install --without-development --ignore-crystal-version`, and swept with `no_codegen = true` under Crystal 1.22.3.
+All 5 repositories were cloned under gitignored `tmp/corpus/<repo>` at pinned commit SHAs, installed via `shards install --without-development --ignore-crystal-version`, and analyzed with `no_codegen = true` under Crystal 1.22.3.
 
-| Repo | Manifest | Pinned Commit SHA | Entrypoint | Types | Functions | Raw Time | Tuned Time | Status |
-|---|---|---|---|---:|---:|---:|---:|---|
-| `cloudamqp/lavinmq` | `targets/lavinmq.yml` | `22e14a3be8c2` | `src/lavinmq.cr` | 493 | 5,320 | 28s | 31s | Live (OK) |
-| `iv-org/invidious` | `targets/invidious.yml` | `1ee5530ccedf` | `src/invidious.cr` (`-D skip_videojs_download`) | 223 | 2,132 | 22s | 23s | Live (OK) |
-| `kemalcr/kemal` | `targets/kemal.yml` | `e9833bf866d8` | `examples/websocket-chat/app.cr` | 53 | 455 | 6s | 6s | Live (OK) |
-| `martenframework/marten` | `targets/marten.yml` | `b5062e7c2331` | `src/marten_cli.cr` | 667 | 4,735 | 9s | 10s | Live (OK) |
-| `mperham/sidekiq.cr` | `targets/sidekiq.yml` | `62468bdeb22c` | `examples/sidekiq.cr` | 36 | 262 | 4s | 4s | Live (OK) |
+| Repo | Manifest | Pinned Commit SHA | Entrypoint | Types | Functions | Raw Time | Tuned Time |
+|---|---|---|---|---:|---:|---:|---:|
+| `cloudamqp/lavinmq` | `targets/lavinmq.yml` | `22e14a3be8c2` | `src/lavinmq.cr` | 493 | 5,320 | 36s | 36s |
+| `iv-org/invidious` | `targets/invidious.yml` | `1ee5530ccedf` | `src/invidious.cr` (`-D skip_videojs_download`) | 223 | 2,132 | 21s | 20s |
+| `kemalcr/kemal` | `targets/kemal.yml` | `e9833bf866d8` | `examples/websocket-chat/app.cr` | 53 | 455 | 6s | 5s |
+| `martenframework/marten` | `targets/marten.yml` | `b5062e7c2331` | `src/marten_cli.cr` | 667 | 4,735 | 10s | 9s |
+| `mperham/sidekiq.cr` | `targets/sidekiq.yml` | `62468bdeb22c` | `examples/sidekiq.cr` | 36 | 262 | 4s | 4s |
 
-## 2. Raw vs. Tuned Compression & Rule Breakdown
+## 2. Iteration Progression (`P7` -> `P8` -> `P9/P10`)
 
-| Repo | Raw | Tuned | Ratio | Reduction | Suppressed Sites | Asym Locks | Lazy Fixes | `Atomic` Fixes | `RWLock` Fixes |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `lavinmq` | 857 | 224 | 3.83x | 73.9% | 629 | 25 | 9 | 83 | 12 |
-| `invidious` | 124 | 23 | 5.39x | 81.5% | 79 | 0 | 0 | 4 | 0 |
-| `kemal` | 81 | 30 | 2.70x | 63.0% | 24 | 1 | 1 | 11 | 0 |
-| `marten` | 299 | 174 | 1.72x | 41.8% | 40 | 0 | 52 | 16 | 0 |
-| `sidekiq` | 67 | 38 | 1.76x | 43.3% | 19 | 0 | 1 | 7 | 0 |
-| **TOTAL** | **1,428** | **489** | **2.92x** | **65.8%** | **791** | **26** | **63** | **121** | **12** |
+| Metric | `P7` | `P8` | `P9/P10` (Latest) |
+|---|---:|---:|---:|
+| Raw findings (all 5 repos) | 1,428 | 1,262 | **1,595** |
+| Tuned findings (all 5 repos) | 489 | 304 | **332** |
+| Raw -> Tuned compression ratio | 2.92x (65.8%) | 4.15x (75.9%) | **4.80x (79.2%)** |
+| Empty witness `"file"` fields | — | 0 | **0** |
+| Absolute `/home/...` witness paths | — | present in `kemal`/`sidekiq` | **0** (`infer_repo_dir` ancestor fix) |
+| Cross-`spawn` false `MT006` cycle (`lavinmq`) | 1 | 1 | **0** (eliminated) |
+| Asymmetric-lock findings (`lavinmq`) | 21 | 21 | **27** (new recall on init-once collections) |
 
-### Breakdown by Rule & Migration Tier
+Note: `P9` fixed a latent recall bug in [`StToMtAuditor`](file:///home/antigravity/lukas8219/crystal-verifier/src/analysis/st_to_mt_auditor.cr) where in-place mutations on init-once collections (`@entries = {} of ...` mutated via `@entries[k] = v`) were skipped when `effectively_immutable?` was true. That surfaced real previously missed races (e.g., `Sidekiq::Server#@processors`, `LavinMQ::DefinitionsStore#@queues/@sessions`, `LavinMQ::Federation::UpstreamStore#@upstream_sets/@upstreams`, and `kemal` websocket-chat `<main>:messages` / `<main>:sockets`), explaining the modest `304 -> 332` tuned count alongside a higher **4.80x (79.2%)** raw-to-tuned compression ratio.
 
-| Repo | Mode | `MT001` | `MT002` | `MT005` | `MT006` | `MT007` | `Tier1_ParallelBreakage` | `Tier3_CooperativeYield` |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| `lavinmq` | Raw | 511 | 102 | 172 | 1 | 71 | 685 | 172 |
-| `lavinmq` | Tuned | 197 | 17 | 3 | 1 | 6 | 221 | 3 |
-| `invidious` | Raw | 51 | 73 | 0 | 0 | 0 | 124 | 0 |
-| `invidious` | Tuned | 20 | 3 | 0 | 0 | 0 | 23 | 0 |
-| `kemal` | Raw | 70 | 11 | 0 | 0 | 0 | 81 | 0 |
-| `kemal` | Tuned | 26 | 4 | 0 | 0 | 0 | 30 | 0 |
-| `marten` | Raw | 244 | 50 | 5 | 0 | 0 | 294 | 5 |
-| `marten` | Tuned | 139 | 30 | 5 | 0 | 0 | 169 | 5 |
-| `sidekiq` | Raw | 62 | 4 | 1 | 0 | 0 | 66 | 1 |
-| `sidekiq` | Tuned | 35 | 2 | 1 | 0 | 0 | 37 | 1 |
+## 3. Tool 1 — ST -> MT Migration Auditor (`sweep` & `verify-bugs`)
 
-Key compression highlights:
-- `invidious` dropped `Video#@info` from 69 raw warnings to 1 clustered finding (`suppressed_sites_count=67`).
-- `lavinmq` collapsed 170 raw `MT005` reentrant-lock findings on `DefinitionsStore#@definitions_lock` to 1 clustered finding (`suppressed_sites_count=169`), and 71 raw `MT007` contract violations to 6 state-root findings.
-- `lavinmq` also surfaced 25 asymmetric lock gaps (`locks_on_write` non-empty, `locks_on_read` empty); `kemal` surfaced 1.
-- Zero `MT003`/`MT004` findings fired on these 5 pinned snapshots after `ExecutionContext` and non-duplex OpenSSL filtering.
+### `sweep` Raw vs. Tuned Breakdown (`benchmarks/{raw,tuned}/*.jsonl`)
 
-## 3. Manual Triage (123 Inspected Tuned Findings)
+| Repo | Raw | Tuned | Ratio | Reduction | Suppressed Sites | Asym Locks | Lazy Fixes | `Atomic` Fixes | `RWLock` Fixes | Rules (Tuned) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `lavinmq` | 973 | 166 | 5.86x | 82.9% | 643 | 27 | 8 | 65 | 14 | `MT001=135, MT002=22, MT005=3, MT007=6` |
+| `invidious` | 116 | 13 | 8.92x | 88.8% | 0 | 0 | 0 | 4 | 0 | `MT001=12, MT002=1` |
+| `kemal` | 84 | 11 | 7.64x | 86.9% | 13 | 0 | 1 | 5 | 0 | `MT001=8, MT002=3` |
+| `marten` | 368 | 122 | 3.02x | 66.8% | 40 | 0 | 46 | 4 | 2 | `MT001=102, MT002=15, MT005=5` |
+| `sidekiq` | 54 | 20 | 2.70x | 63.0% | 5 | 0 | 1 | 5 | 0 | `MT001=17, MT002=2, MT005=1` |
+| **TOTAL** | **1,595** | **332** | **4.80x** | **79.2%** | **701** | **27** | **56** | **83** | **16** | `Tier1=323, Tier3=9` |
 
-Up to 25 findings per repo were inspected directly against the corresponding source lines in `tmp/corpus/<repo>/`. Sampling strategy is noted per row so counts remain reproducible:
+### `verify-bugs` Bounded 2-Fiber Interleaving Simulator
 
-- `lavinmq` (n=25): 20 asymmetric `MT001` findings + all 3 `MT005` + 1 `MT006` + 1 `MT007` (`Channel#@unacked`).
-- `invidious` (n=23): all 23 tuned findings.
-- `kemal` (n=25): first 25 tuned findings (includes `RouteHandler#@cached_routes`, the 1 asymmetric lock finding).
-- `marten` (n=25): first 20 tuned findings + all 5 `MT005` findings.
-- `sidekiq` (n=25): first 22 tuned findings + both `MT002` + the 1 `MT005` finding.
+Runs deterministic BFS over up to `MAX_STATES = 4096` states (`MAX_STEPS_PER_FIBER = 24`) per witness pair in [`InterleavingSimulator`](file:///home/antigravity/lukas8219/crystal-verifier/src/verification/interleaving_simulator.cr):
 
-| Repo | Inspected | `TP-Migration` | `TP-Cooperative` | `FP-BootOrMove` | `FP-WrapperOrAlias` | Combined TP Rate |
+| Repo | `PROVEN_BUG` | `REFUTED_SAFE` | `NEEDS_TRIAGE` | Proven Bug Classes |
+|---|---:|---:|---:|---|
+| `lavinmq` | 161 | 4 | 1 | `DATA_RACE=127, COLLECTION_CORRUPTION=25, LOST_UPDATE=8, TOCTOU_YIELD=1` |
+| `invidious` | 13 | 0 | 0 | `DATA_RACE=11, LOST_UPDATE=1, COLLECTION_CORRUPTION=1` |
+| `kemal` | 11 | 0 | 0 | `DATA_RACE=9, LOST_UPDATE=1, COLLECTION_CORRUPTION=1` |
+| `marten` | 121 | 1 | 0 | `DATA_RACE=105, COLLECTION_CORRUPTION=12, TOCTOU_YIELD=4` |
+| `sidekiq` | 20 | 0 | 0 | `DATA_RACE=15, LOST_UPDATE=2, COLLECTION_CORRUPTION=2, TOCTOU_YIELD=1` |
+
+#### Concrete Verified Interleaving Traces (Examples)
+
+- **`lavinmq` — `PROVEN_LOST_UPDATE` on `LavinMQ::AMQP::Client#@_stats_buffered`** (`src/lavinmq/amqp/client.cr:39`, 5 states, 4 steps):
+  1. `[F1] Read(@_stats_buffered)` in `_stats_resize`
+  2. `[F2] Read(@_stats_buffered)` in `update_rates`
+  3. `[F1] WriteRmw(@_stats_buffered)` in `_stats_resize`
+  4. `[F2] WriteRmw(@_stats_buffered)` in `update_rates` (clobbers F1)
+- **`invidious` — `PROVEN_LOST_UPDATE` on `Invidious::HttpServer::StaticAssetsHandler::@@current_cache_size`** (`src/invidious/http_server/static_assets_handler.cr:76`, 5 states, 4 steps): two fibers read `@@current_cache_size` in `flush_io_to_cache` before committing overlapping RMW updates.
+- **`sidekiq` — `PROVEN_LOST_UPDATE` on `Sidekiq::Processor::@@failure`** (`src/sidekiq/server/processor.cr:146`, 12 states, 6 steps): both fibers yield at `processor.cr:144` and interleave read/modify/write updates to `@@failure` in `stats`.
+- **`lavinmq` — `REFUTED_SAFE` (4 pairs):** `AMQP::Channel#@unacked`, `AMQP::Consumer#@has_capacity`, `MQTT::Client#@socket`, and `MQTT::Session#@metadata_username` preserved mutual exclusion across all reachable 2-fiber interleavings (4 to 13 states explored).
+
+## 4. Tool 2 — Static Bug Hunter (`bug-hunt`) & Zero-Lean Auto Formal Verification (`auto-verify`)
+
+### `bug-hunt` Post-Polish Results (`BUG001`–`BUG005`)
+
+Post-polish filters eliminated ternary-guard FPs (`lavinmq/src/lavinmq/queue_stats.cr:27`), `Crystal::SizeOf` divisor FPs (`lavinmq/src/lavinmq/message_store.cr:292,1049`), Crystal block `yield` FPs (`BUG004` dropped `7 -> 2` in `lavinmq`), and `String#%` formatting FPs (`marten` `BUG001` dropped `22 -> 2`).
+
+| Repo | Total | `BUG001` | `BUG002` | `BUG003` | `BUG004` | `BUG005` |
 |---|---:|---:|---:|---:|---:|---:|
-| `lavinmq` | 25 | 13 | 2 | 5 | 5 | 60.0% |
-| `invidious` | 23 | 3 | 0 | 1 | 19 | 13.0% |
-| `kemal` | 25 | 1 | 0 | 24 | 0 | 4.0% |
-| `marten` | 25 | 7 | 3 | 13 | 2 | 40.0% |
-| `sidekiq` | 25 | 6 | 1 | 4 | 14 | 28.0% |
-| **TOTAL** | **123** | **30 (24.4%)** | **6 (4.9%)** | **47 (38.2%)** | **40 (32.5%)** | **36 / 123 (29.3%)** |
+| `lavinmq` | 15 | 4 | 9 | 0 | 2 | 0 |
+| `invidious` | 14 | 0 | 13 | 1 | 0 | 0 |
+| `kemal` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `marten` | 128 | 2 | 126 | 0 | 0 | 0 |
+| `sidekiq` | 5 | 0 | 5 | 0 | 0 | 0 |
 
-On the **asymmetric lock subset** across `lavinmq` (20 inspected) and `kemal` (1 inspected), precision was **13 / 21 (61.9%)** — far above the unranked pool, validating RacerD asymmetric lock promotion (Rule C3) as the highest-signal triage queue.
+Selected verified real-world hits:
+- **`BUG004` (`lavinmq`):** `src/lavinmq/amqp/queue/queue.cr:1232#drop_overflow` and `src/lavinmq/broker_service.cr:109#start` — both invoke `Fiber.yield` while holding `@msg_store_lock` / `@lock`.
+- **`BUG003` (`invidious`):** `src/invidious/yt_backend/socks_proxy.cr:112#request_connect` — unguarded narrowing cast `port.to_u16` from `Int32` to `UInt16`.
+- **`BUG001` (`lavinmq`):** `src/lavinmq/amqp/queue/queue.cr:827,833#calculate_retry_delay` (`cap // mult`, `cap // delay`) and `src/lavinmq/stat_log.cr:127,136` (`@capacity`).
+- **`BUG001` (`marten`):** `src/marten/cli/spinner.cr:66#refresh_spinner` and `src/marten/handlers/concerns/request_forgery_protection.cr:119#mask_cipher_secret` (`size`).
 
-## 4. Top Real-World ST -> MT Bugs Discovered
+### `auto-verify` Formal Coverage Matrix (Zero Manual Lean, Real Lean 4 `v4.16.0` Kernel)
 
-All suggested fixes use valid Crystal 1.22.3 synchronization primitives (`Sync::Mutex`, `Sync::RWLock`, `Sync::Exclusive(T)`, `Sync::Shared(T)`, `Atomic(T)`).
+Executed with `--max-fns 100 --max-vcs 40` emitting certificates into temporary dirs outside protected `lean/` and checking them with `lake env lean`. **Zero `[unknown]` Lean syntax or typeclass errors** occurred across all 5 repositories, and **every emitted `AutoPure.lean` passed Lean 4 kernel checking (`pure_lean_kernel_ok = true`)**.
 
-### 1. `LavinMQ::AMQP::Client#@last_sent_frame` (`TP-Migration`, asymmetric lock)
-- **Write witness:** `src/lavinmq/amqp/client.cr:306` in `#send` (holds `@write_lock`).
-- **Conflict witness:** `src/lavinmq/amqp/client.cr:260` in `#received_from_socket` (`locks_on_read=[]`, `+2` suppressed sites).
-- **Bug:** The write fiber updates `@last_sent_frame` inside `@write_lock.synchronize`, while the read fiber compares `@last_sent_frame + heartbeat_interval_ms.milliseconds < now` unlocked. Under `ExecutionContext::Parallel`, this is a data race on a multi-word/timestamp value.
-- **Suggested Crystal 1.22.3 fix:** Store monotonic ticks in `Atomic(Int64)` (or read `@last_sent_frame` under `@write_lock.synchronize`).
+| Repo | Live Fns | Selected | `auto_pure_lean` (kernel OK) | `auto_vc_discharged` | `auto_vc_failed` | `auto_monitor_invariant` | `needs_manual_lean` | Auto-Covered | VCs (Total/OK/Fail) | Unknowns | Time |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|
+| `lavinmq` | 4,522 | 100 | 0 (`-`) | 11 | 13 | 4 | 72 | **15%** (15/100) | 40 / 22 / 20 | 0 | 19s |
+| `invidious` | 1,176 | 100 | 46 (`true`) | 11 | 13 | 0 | 30 | **57%** (57/100) | 40 / 18 / 22 | 0 | 21s |
+| `kemal` | 275 | 100 | 2 (`true`) | 3 | 13 | 0 | 82 | **5%** (5/100) | 20 / 5 / 15 | 0 | 8s |
+| `marten` | 3,923 | 100 | 75 (`true`) | 11 | 11 | 0 | 3 | **86%** (86/100) | 40 / 23 / 17 | 0 | 11s |
+| `sidekiq` | 192 | 100 | 0 (`-`) | 2 | 19 | 0 | 79 | **2%** (2/100) | 35 / 4 / 31 | 0 | 7s |
 
-### 2. `LavinMQ::MQTT::Client#@closed` (`TP-Migration`, asymmetric lock)
-- **Write witness:** `src/lavinmq/mqtt/client.cr:557` in `#close` (holds `@state_lock`).
-- **Conflict witness:** `src/lavinmq/mqtt/client.cr:73` in `#closed?` (`locks_on_read=[]`, `+3` suppressed sites).
-- **Bug:** `#close` mutates `@closed` under `@state_lock`, while the `getter? closed` reader bypasses `@state_lock`.
-- **Suggested Crystal 1.22.3 fix:** Replace `@closed` with `Atomic(Bool)` (with `:acquire`/`:release` ordering) or guard `#closed?` with `@state_lock.synchronize`.
+Selected real-world Lean 4 `bv_decide` counterexamples:
+- **`lavinmq` — `FloorDiv` `INT_MIN // -1` overflow:**
+  - `src/lavinmq/amqp/queue/queue.cr:827#calculate_retry_delay`: `mult = 0xffffffff#32, cap = 0x80000000#32`
+  - `src/lavinmq/amqp/queue/queue.cr:833#calculate_retry_delay`: `delay = 0xffffffff#32, cap = 0x80000000#32`
+  - `src/lavinmq/message_store.cr:512#avg_bytesize`: `size = 0xffffffff#32, bytesize = 0x80000000#32`
+- **`invidious` — `IntCastChecked` narrowing/signedness:**
+  - `lib/pg/src/pg/result_set.cr:156` (`PG::ResultSet#safe_read`): `col_bytesize = 0xffffffffffffffff#64`
+  - `src/invidious/channels/about.cr:178` (`get_about_info`): `x = 0xffffffff00000001#64`
+  - `src/invidious/helpers/utils.cr:25` (`decode_length_seconds`): `x = 0xffffffff00000001#64`
+- **`marten` — `FloorMod` div-by-zero & `IntCastChecked`:**
+  - `src/marten/cli/spinner.cr:66#refresh_spinner`: `b = 0x00000000#32`
+  - `src/marten/handlers/concerns/request_forgery_protection.cr:119#mask_cipher_secret`: `b = 0x00000000#32`
+  - `src/marten/conf/global_settings/database.cr:176#port=`: `__arg10 = 0xffffffff00000001#64`
+- **`kemal` — `IntCastChecked` / `SubChecked` / `AddChecked`:**
+  - `src/kemal/file_upload.cr:33#initialize`: `x = 0xffffffffffffffff#64`
+  - `src/kemal.cr:117#wait_for_in_flight_requests`: `remaining = 0x00000000#32, b = 0x80000000#32`
 
-### 3. `MFile#@capacity`, `MFile#@pos`, and `MFile#@size` (`TP-Migration`, asymmetric locks)
-- **Write witnesses:** `src/lavinmq/mfile.cr:228` (`@capacity`), `:230` (`@pos`), `:229` (`@size`) in `#truncate_mapping` (holds `@mapping_lock`).
-- **Conflict witnesses:** `src/lavinmq/mfile.cr:38#capacity` (`+3` suppressed), `:333#read` (`+11` suppressed), `:131#stat_file` (`+18` suppressed) — all with `locks_on_read=[]`.
-- **Bug:** Resizing/truncating mutates mapping bounds under `@mapping_lock` while hot-path readers read `@size`, `@capacity`, and `@pos` unlocked — directly analogous to the `lavinmq#2085` pattern.
-- **Suggested Crystal 1.22.3 fix:** Use `Atomic(Int64)` for lock-free single-word visibility where independent, or protect paired `(capacity, size, pos)` updates under `@mapping_lock.synchronize` (or `Sync::RWLock`).
+## 5. Daily CI End-to-End Smoke Test (`sidekiq`)
 
-### 4. `LavinMQ::AMQP::Queue#@exclusive_consumer` & `@single_active_consumer` & `@delayed_retry_queue` (`TP-Migration`, asymmetric locks)
-- **Witnesses:**
-  - `src/lavinmq/amqp/queue/queue.cr:995#tear_down` (`@consumers_lock`) vs `:548#has_exclusive_consumer?` (unlocked, `+3` suppressed).
-  - `src/lavinmq/amqp/queue/queue.cr:1644#add_consumer` (`@consumers_lock`) vs `:337#single_active_consumer` (unlocked, `+1` suppressed).
-  - `src/lavinmq/amqp/queue/queue.cr:749#init_retry_queue` (`@retry_queue_lock`) vs `:1770#purge_delayed` (unlocked, `+1` suppressed).
-- **Suggested Crystal 1.22.3 fix:** Use `Atomic(Bool)` for `@exclusive_consumer`, and guard `@single_active_consumer` / `@delayed_retry_queue` reads with `@consumers_lock.synchronize` / `@retry_queue_lock.synchronize` respectively.
+Running [`scripts/daily_ci_audit.sh`](file:///home/antigravity/lukas8219/crystal-verifier/scripts/daily_ci_audit.sh) on `sidekiq` (`--max-fns 50 --max-vcs 25`, real Lean enabled) produced all human and AI-agent artifacts cleanly with `0` unknown VC gaps:
+- `report.sarif` (64 KB, SARIF 2.1.0, `41` results)
+- `report.html` (88 KB, self-contained interactive dashboard, `41` cards)
+- `report.md` / `agent_digest.md` (16 KB)
+- `agent.json` (109 KB, `41` findings) & `agent_digest.json` (12 KB, `41` active findings)
+- `auto_verify.json` (43 KB, `3/50` auto-covered, `21` failed VCs) + `lean_certs/`
 
-### 5. `LavinMQ::AMQP::Channel#@unacked` (`TP-Migration`, `MT007` contract breach)
-- **Witness:** `src/lavinmq/amqp/channel.cr:62#unacked` (`+31` suppressed sites).
-- **Bug:** Unsynchronized `getter unacked = Deque(Unack).new` exposes the internal deque directly, violating the `@unacked_lock` `guarded_by` contract in `targets/lavinmq.yml`.
-- **Suggested Crystal 1.22.3 fix:** Return snapshots or wrap mutations and reads in `Sync::Exclusive(Deque(Unack))#lock` or `@unacked_lock.synchronize`.
+## 6. Remaining Gaps & Next Opportunities
 
-### 6. `LavinMQ::AMQP::Client#@channels` (`TP-Cooperative`, `MT005`)
-- **Witness:** `src/lavinmq/amqp/client.cr:478#close_channels` -> `Fiber.yield` at line `480` -> `@channels.clear` at line `482`.
-- **Bug:** Yields every 512 closed channels between iterating `@channels.values` and calling `@channels.clear`, allowing concurrent fibers to observe or mutate `@channels` mid-teardown.
-- **Suggested Crystal 1.22.3 fix:** Guard `@channels` updates with `Sync::Mutex#synchronize` (drain into a local array under the lock, then close and yield outside the lock).
-
-### 7. `LavinMQ::Shovel::Runner#@state` (`TP-Migration`, asymmetric lock)
-- **Write witness:** `src/lavinmq/shovel/runner.cr:291#resume` (holds `@pause_lock`).
-- **Conflict witness:** `src/lavinmq/shovel/runner.cr:78#run` (unlocked write).
-- **Suggested Crystal 1.22.3 fix:** Guard all `@state` transitions with `@pause_lock.synchronize` or `Sync::Exclusive(State)`.
-
-### 8. `Kemal::RouteHandler#@cached_routes` (`TP-Migration`, asymmetric lock)
-- **Write witness:** `src/kemal/route_handler.cr:134#cached_routes=` (holds `@cache_mutex`, with comment *"Setter is synchronized for thread-safety when specs reset the cache"*).
-- **Conflict witness:** `src/kemal/route_handler.cr:130#cached_routes` (unlocked getter).
-- **Suggested Crystal 1.22.3 fix:** Acquire `@cache_mutex.synchronize` inside `def cached_routes` as well (or use `Sync::Exclusive(LRUCache(String, Radix::Result(Route)))`).
-
-### 9. `Invidious::HttpServer::StaticAssetsHandler::@@cached_files` & `@@current_cache_size` (`TP-Migration`)
-- **Witnesses:**
-  - `src/invidious/http_server/static_assets_handler.cr:77#flush_io_to_cache` vs `:121#clear_cache` (`MT002`, `+1` suppressed).
-  - `src/invidious/http_server/static_assets_handler.cr:76#flush_io_to_cache` vs `:120#clear_cache` (`MT001`).
-- **Bug:** Global class `Hash` and byte counter are mutated directly from HTTP request fibers with no lock. Under `ExecutionContext::Parallel`, concurrent `flush_io_to_cache` calls corrupt the `Hash` bucket array and lose cache-size updates.
-- **Suggested Crystal 1.22.3 fix:** Wrap `@@cached_files` and `@@current_cache_size` together in `Sync::Exclusive` (or protect both with a single `Sync::Mutex#synchronize` / `Sync::RWLock`).
-
-### 10. `Invidious::User::Cookies::@@secure` (`TP-Migration`)
-- **Witnesses:** `src/invidious/user/cookies.cr:18#sid` vs `:39#prefs` (`+2` suppressed sites).
-- **Bug:** Request handlers flip the process-global `@@secure` `Bool` to `false` when handling `.i2p` domains with no synchronization.
-- **Suggested Crystal 1.22.3 fix:** Compute cookie `secure` per request as a local boolean instead of mutating `@@secure` (or use `Atomic(Bool)` if truly global state is intended).
-
-### 11. `Marten::Asset::Engine#@loaded_manifests` & `Marten::@@{apps,env,root,routes,settings}` (`TP-Migration`, lazy memoization)
-- **Witnesses:**
-  - `src/marten/asset/engine.cr:42#loaded_manifests` (reads files via `File.read` inside `@loaded_manifests ||= ...` — `CanYield` I/O during lazy setup).
-  - `src/marten.cr:61#apps`, `:118#env`, `:135#root`, `:147#routes`, `:157#settings` (all unguarded `@@x ||= ...`).
-- **Suggested Crystal 1.22.3 fix:** Guard `CanYield` lazy initialization (`@loaded_manifests`) with fiber-aware `Sync::Mutex#synchronize` (avoid non-yielding spinlocks across I/O); guard `@@apps`/`@@env`/`@@root`/`@@routes`/`@@settings` with `Sync::Mutex#synchronize` or `Sync::Exclusive(T?)` if accessed concurrently before `Marten.setup` finishes.
-
-### 12. `Sidekiq::Processor::@@worker_state`, `@@processed`, `@@failure`, and `#@done` (`TP-Migration` / `TP-Cooperative`)
-- **Witnesses:**
-  - `src/sidekiq/server/processor.cr:142#stats` vs `:149#stats` (`MT002` + `MT005` — inserts into shared `@@worker_state` hash, yields for the entire job, then deletes in `ensure`).
-  - `src/sidekiq/server/processor.cr:132#fetch_counts` vs `:138#reset_counts` (`@@failure`) and `:137#reset_counts` (`@@processed`).
-  - `src/sidekiq/server/processor.cr:34#terminate` vs `:76#fetch` (`@done`).
-- **Suggested Crystal 1.22.3 fix:** Protect `@@worker_state` with `Sync::Mutex#synchronize` (or `Sync::Exclusive(Hash(...))`), replace `@@processed`/`@@failure` with `Atomic(Int64)`/`Atomic(Int32)` (or guard the read-and-reset pair under one `Sync::Mutex#synchronize` so counts stay consistent), and replace `@done` with `Atomic(Bool)`.
-
-## 5. Remaining False-Positive Buckets & Next-Iteration CIR Improvements
-
-1. **`FP-BootOrMove` — 47 / 123 (38.2%)**
-   - **Uncalled test-reset helpers (22/25 in `kemal`):** `Kemal::Config#clear` (documented as spec-only) is never called from `examples/websocket-chat/app.cr`, yet it stays in the audit because removing the broad reachability drop kept all non-trivial methods alive.
-     - *Next step:* Re-introduce a targeted reachability filter that excludes uncalled methods annotated/named like test resets (`#clear`/`#reset` on config singletons) when a closed-world `main` exists and `HTTP::Server#listen` dominates request serving, while still seeding `HTTP::Handler#call` and `Proc`/callback entrypoints.
-   - **Boot/recovery methods inside broker classes (5/25 in `lavinmq`, 4/25 in `sidekiq`, 13/25 in `marten`):** `load!`, `load_state`, `load_from_disk`, `Sidekiq::Job.register`, and `Marten::CLI::*` class-macro DSL setters execute before instances/tables are published to concurrent workers.
-     - *Next step:* Track object-publication dominance (constructor -> `load_from_disk` -> `register`/`spawn`) per class rather than only in top-level `<main>`.
-
-2. **`FP-WrapperOrAlias` — 40 / 123 (32.5%)**
-   - **Per-request / per-job DTOs (14/25 in `sidekiq`, 7 in `invidious`, 2 in `marten`):** `Sidekiq::Job`, `Video`, `ChannelVideo`, and `Marten::Template::Context` are allocated per job/request but conservatively marked escaped when passed to serialization, logging, or `yield` helpers.
-     - *Next step:* Extend `EscapeAnalyzer` with ownership-preserving read-only serialization summaries (`to_json`, `from_json`, `Log.info`) and field-level escape tracking instead of whole-type tainting.
-   - **Pool-checked-out resources (10/23 in `invidious`):** `HTTP::Client` instances are checked out exclusively from `DB::Pool`, so two fibers do not touch the same `HTTP::Client` simultaneously.
-     - *Next step:* Model `DB::Pool#checkout`/`#using` exclusive borrow semantics as disconnected regions in `RegionIsolation`.
-   - **Captured local `Mutex` protecting captured local container (`invidious` `NotificationJob#begin:to_notify`):** Both spawned fibers synchronize on the same local `notify_mutex`, but `RegionIsolation` does not yet track captured mutex-to-variable correlation across `spawn` closures.
-     - *Next step:* Pair closure-captured `Mutex`/`Sync::Mutex` variables with the variables accessed inside their `.synchronize` blocks during `RegionIsolation`.
-   - **`Sync::Exclusive(T)` block-argument delegation (`lavinmq` `Persister::Batch#@acks`) & private lock-holding helpers (`AMQP::Exchange#@federation_staged`, `AMQP::Queue#@staged_settings`, `MQTT::PacketIdLog#@mfile`):** `LockPropagation` missed a subset of multi-hop private helpers or `Sync::Exclusive(Batch)#lock { |batch| ... }` accesses.
-     - *Next step:* Propagate `Sync::Exclusive(T)#lock` ownership onto the yielded block parameter type's field accesses and resolve 2-hop private helper locks before promoting asymmetric lock findings.
-   - **Unresolved method name in `MT006` (`src/lavinmq/mqtt/session.cr:396#<unknown>`):** Improve `extract_method_from_msg` in `StToMtAuditor` so `LockGraph` messages preserve enclosing function names and lock pairs (`@client_lock -> @msg_store_lock`) in `state_root` and `witness_write.method`.
+1. **`NotNilChecked` opaque counterexamples in `sidekiq`:** Lean `bv_decide` reports `BitVec.ofBool opt_val.isSome = 0x0#1` as a potentially spurious abstracted variable when no dominating non-nil guard exists; improving `VCGen`'s counterexample phrasing for `Option Unit` will make those messages cleaner for human reviewers.
+2. **Owner-locked/boot-phase remaining noise:** `kemal` (`Kemal::Config#@*`, `RouteHandler#@registered_methods`), `invidious` (`Config*` DTOs), `lavinmq` (`Raft::Core` remaining methods), and `marten` (macro DSL setup fields) remain good targets for future `agent-digest` + feedback-driven refinement.
+3. **Full-repo formal coverage scaling:** Current `auto-verify` capped at `--max-fns 100 --max-vcs 40` ran in 7s–21s per repo. Batching VC checks across parallel `lake env lean` invocations would let CI expand coverage beyond the top 100 prioritized functions.

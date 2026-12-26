@@ -28,6 +28,8 @@ private def audit_crystal_source(
   context_filter : Bool = true,
   assume_parallel_default : Bool = true,
   extra_shared_roots : Array(String) = [] of String,
+  asymmetric_only : Bool = false,
+  library_mode : Bool = false,
 ) : Array(CrystalVerifier::Analysis::ClusteredFinding)
   with_temp_app_dir(source) do |dir, path|
     analysis = CrystalVerifier::Frontend.analyze_closed_world(path)
@@ -44,6 +46,8 @@ private def audit_crystal_source(
       assume_parallel_default: assume_parallel_default,
       extra_shared_roots: extra_shared_roots,
       use_default_shared_roots: true,
+      asymmetric_only: asymmetric_only,
+      library_mode: library_mode,
     )
     CrystalVerifier::Analysis::StToMtAuditor.new(mod, opts).audit
   end
@@ -543,6 +547,678 @@ describe "ST -> MT high-signal / low-noise concurrency auditing" do
         rc_reg.should eq(1)
         File.read_lines(jsonl_path).reject(&.empty?).size.should eq(1)
       end
+    end
+  end
+
+  describe "P8.1: Closed-world dead-method pruning" do
+    it "prunes uncalled spec-reset helpers and does not let typed calls revive sibling setters" do
+      source = <<-CR
+        class ServerConfig
+          class_property instance = new
+          getter port : Int32
+
+          def initialize
+            @port = 8080
+          end
+
+          def clear
+            @port = 3000
+          end
+
+          def reset_all
+            clear
+          end
+        end
+
+        class WorkerLike
+          property bid : String?
+
+          def initialize
+            @bid = nil
+          end
+        end
+
+        class JobLike
+          property bid : String?
+
+          def initialize
+            @bid = nil
+          end
+        end
+
+        class AppServer
+          def serve(w : WorkerLike, j : JobLike)
+            arr = ["a"]
+            arr.clear
+            w.bid = "b1"
+            puts ServerConfig.instance.port
+            puts j.bid
+          end
+        end
+
+        srv = AppServer.new
+        w = WorkerLike.new
+        j = JobLike.new
+        spawn do
+          srv.serve(w, j)
+        end
+        CR
+
+      tuned = audit_crystal_source(source, boot_filter: true, extra_shared_roots: ["AppServer", "ServerConfig", "JobLike"])
+      tuned.select { |f| f.state_root == "ServerConfig#@port" }.should be_empty
+      tuned.select { |f| f.state_root == "JobLike#@bid" }.should be_empty
+
+      unfiltered = audit_crystal_source(source, boot_filter: false, extra_shared_roots: ["AppServer", "ServerConfig", "JobLike"])
+      unfiltered.select { |f| f.state_root == "ServerConfig#@port" }.should_not be_empty
+    end
+  end
+
+  describe "P8.2: Constructor-only helper immutability" do
+    it "treats private helpers called only from initialize as init-only, but flags them when also called concurrently" do
+      safe_source = <<-CR
+        class RedisConfigLike
+          getter host : String
+
+          def initialize(raw : String)
+            @host = "localhost"
+            initialize_from_env(raw)
+          end
+
+          private def initialize_from_env(raw : String)
+            @host = raw
+          end
+        end
+
+        cfg = RedisConfigLike.new("redis.local")
+        spawn { puts cfg.host }
+        spawn { puts cfg.host }
+        CR
+
+      unsafe_source = <<-CR
+        class RedisConfigLike
+          getter host : String
+
+          def initialize(raw : String)
+            @host = "localhost"
+            initialize_from_env(raw)
+          end
+
+          def reconfigure(raw : String)
+            initialize_from_env(raw)
+          end
+
+          private def initialize_from_env(raw : String)
+            @host = raw
+          end
+        end
+
+        cfg = RedisConfigLike.new("redis.local")
+        spawn { cfg.reconfigure("other") }
+        spawn { puts cfg.host }
+        CR
+
+      audit_crystal_source(safe_source, extra_shared_roots: ["RedisConfigLike"]).select { |f| f.state_root.includes?("RedisConfigLike#@host") }.should be_empty
+      audit_crystal_source(unsafe_source, extra_shared_roots: ["RedisConfigLike"]).select { |f| f.state_root.includes?("RedisConfigLike#@host") }.should_not be_empty
+    end
+  end
+
+  describe "P8.3: Cross-module lock propagation and Sync::Exclusive confinement" do
+    it "propagates @policy_lock across included modules and keeps Sync::Exclusive payloads confined" do
+      source = <<-CR
+        require "sync/mutex"
+        require "sync/exclusive"
+
+        module PolicyLike
+          def initialize_policy
+            @policy_lock = Sync::Mutex.new
+          end
+
+          def apply_policy(val : Int32)
+            @policy_lock.synchronize do
+              stage_policy(val)
+            end
+          end
+        end
+
+        class QueueLike
+          include PolicyLike
+
+          def initialize
+            @policy_lock = Sync::Mutex.new
+            @staged = 0
+          end
+
+          def stage_policy(val : Int32)
+            @staged = val
+          end
+        end
+
+        class BatchLike
+          getter items : Array(Int32)
+
+          def initialize
+            @items = [] of Int32
+          end
+
+          def add_item(x : Int32)
+            @items << x
+          end
+        end
+
+        class PersisterLike
+          def initialize
+            @pending = Sync::Exclusive(BatchLike).new(BatchLike.new)
+          end
+
+          def enqueue(x : Int32)
+            @pending.lock do |b|
+              b.add_item(x)
+            end
+          end
+        end
+
+        q = QueueLike.new
+        p = PersisterLike.new
+        spawn { q.apply_policy(1) }
+        spawn { q.apply_policy(2) }
+        spawn { p.enqueue(10) }
+        spawn { p.enqueue(20) }
+        CR
+
+      findings = audit_crystal_source(source, extra_shared_roots: ["QueueLike", "PersisterLike"])
+      findings.select { |f| f.state_root == "QueueLike#@staged" }.should be_empty
+      findings.select { |f| f.state_root == "BatchLike#@items" }.should be_empty
+    end
+  end
+
+  describe "P8.4: Closure-captured local Mutex correlation" do
+    it "suppresses double-spawn capture when guarded by the same captured local Mutex and flags unlocked or disjoint locks" do
+      safe_source = <<-CR
+        require "sync/mutex"
+
+        class NotifierLike
+          def run
+            to_notify = {} of String => Int32
+            mu = Sync::Mutex.new
+            spawn do
+              mu.synchronize do
+                to_notify["a"] = 1
+              end
+            end
+            spawn do
+              mu.synchronize do
+                to_notify.clear
+              end
+            end
+          end
+        end
+
+        n = NotifierLike.new
+        spawn { n.run }
+        CR
+
+      unlocked_source = <<-CR
+        require "sync/mutex"
+
+        class NotifierLike
+          def run
+            to_notify = {} of String => Int32
+            mu = Sync::Mutex.new
+            spawn do
+              mu.synchronize do
+                to_notify["a"] = 1
+              end
+            end
+            spawn do
+              to_notify.clear
+            end
+          end
+        end
+
+        n = NotifierLike.new
+        spawn { n.run }
+        CR
+
+      disjoint_source = <<-CR
+        require "sync/mutex"
+
+        class NotifierLike
+          def run
+            to_notify = {} of String => Int32
+            mu1 = Sync::Mutex.new
+            mu2 = Sync::Mutex.new
+            spawn do
+              mu1.synchronize do
+                to_notify["a"] = 1
+              end
+            end
+            spawn do
+              mu2.synchronize do
+                to_notify.clear
+              end
+            end
+          end
+        end
+
+        n = NotifierLike.new
+        spawn { n.run }
+        CR
+
+      audit_crystal_source(safe_source).select { |f| f.state_root.includes?("to_notify") }.should be_empty
+      audit_crystal_source(unlocked_source).select { |f| f.rule_id == "MT001" && f.state_root.includes?("to_notify") }.should_not be_empty
+      audit_crystal_source(disjoint_source).select { |f| f.rule_id == "MT001" && f.state_root.includes?("to_notify") }.should_not be_empty
+    end
+  end
+
+  describe "P8.5: Per-request DTO and exclusive pool-checkout escape precision" do
+    it "keeps local DTOs serialized via to_json/pure getters and DB::Pool payloads non-shared" do
+      source = <<-CR
+        module DB
+          class Pool(T)
+            def initialize(@item : T)
+            end
+
+            def checkout : T
+              @item
+            end
+          end
+        end
+
+        class PooledClient
+          property timeout : Int32
+          property host : String
+
+          def initialize
+            @timeout = 30
+            @host = "localhost"
+          end
+
+          def configure(host : String)
+            @host = host
+          end
+        end
+
+        class VideoLike
+          getter id : String
+
+          def initialize(@id : String)
+          end
+
+          def to_json : String
+            @id
+          end
+
+          def touch
+            @id = "changed"
+          end
+        end
+
+        class RequestHandler
+          def initialize
+            @pool = DB::Pool(PooledClient).new(PooledClient.new)
+          end
+
+          def handle(id : String)
+            v = VideoLike.new(id)
+            puts v.id
+            puts v.to_json
+            c = @pool.checkout
+            c.timeout = 10
+            c.configure("example.com")
+          end
+        end
+
+        h = RequestHandler.new
+        spawn { h.handle("abc") }
+        spawn { h.handle("def") }
+        CR
+
+      findings = audit_crystal_source(source, extra_shared_roots: ["RequestHandler"])
+      findings.select { |f| f.state_root.starts_with?("VideoLike#") }.should be_empty
+      findings.select { |f| f.state_root.starts_with?("PooledClient#") }.should be_empty
+    end
+  end
+
+  describe "P8.6: MT006 lock-cycle attribution and asymmetric-first ranking" do
+    it "populates MT006 state_root/methods, sorts asymmetric findings first, and filters via asymmetric_only" do
+      source = <<-CR
+        require "sync/mutex"
+
+        class BrokerLike
+          def initialize
+            @a = Sync::Mutex.new
+            @b = Sync::Mutex.new
+            @size = 0_u32
+            @free = 0_u32
+          end
+
+          def first_order
+            @a.synchronize do
+              @b.synchronize do
+                @size += 1_u32
+              end
+            end
+          end
+
+          def second_order
+            @b.synchronize do
+              @a.synchronize do
+                @size += 1_u32
+              end
+            end
+          end
+
+          def size_unlocked : UInt32
+            @size
+          end
+
+          def bump_free
+            @free += 1_u32
+          end
+
+          def read_free : UInt32
+            @free
+          end
+        end
+
+        bk = BrokerLike.new
+        spawn { bk.first_order }
+        spawn { bk.second_order }
+        spawn { bk.size_unlocked }
+        spawn { bk.bump_free }
+        spawn { bk.read_free }
+        CR
+
+      all = audit_crystal_source(source, extra_shared_roots: ["BrokerLike"])
+      mt006 = all.find { |f| f.rule_id == "MT006" }
+      mt006.should_not be_nil
+      mt006.not_nil!.state_root.should contain("BrokerLike#")
+      mt006.not_nil!.state_root.should contain("@a")
+      mt006.not_nil!.state_root.should contain("@b")
+      mt006.not_nil!.witness_write.method.should_not eq("<unknown>")
+
+      # Asymmetric finding (`@size`) must sort before non-asymmetric `@free` inside Tier1.
+      size_idx = all.index { |f| f.rule_id == "MT001" && f.state_root == "BrokerLike#@size" }
+      free_idx = all.index { |f| f.rule_id == "MT001" && f.state_root == "BrokerLike#@free" }
+      size_idx.should_not be_nil
+      free_idx.should_not be_nil
+      size_idx.not_nil!.should be < free_idx.not_nil!
+
+      asym = audit_crystal_source(source, extra_shared_roots: ["BrokerLike"], asymmetric_only: true)
+      asym.should_not be_empty
+      asym.all? { |f| !f.locks_on_write.empty? && f.locks_on_read.empty? }.should be_true
+      asym.any? { |f| f.state_root == "BrokerLike#@size" }.should be_true
+      asym.any? { |f| f.state_root == "BrokerLike#@free" }.should be_false
+    end
+  end
+
+  describe "P8.7: Stdlib HTTP::StaticFileHandler hook liveness and single-site global collection writes" do
+    it "emits MT002 for a single steady-state write site mutating a class Hash inside an HTTP::StaticFileHandler subclass" do
+      source = <<-CR
+        require "http/server/handler"
+        require "http/server/handlers/static_file_handler"
+
+        class AssetsHandlerLike < HTTP::StaticFileHandler
+          @@cached_files = {} of String => Bytes
+
+          private def serve_file(context : HTTP::Server::Context, file_path : String)
+            @@cached_files[file_path] = Bytes.empty
+          end
+        end
+
+        handler = AssetsHandlerLike.new(".")
+        spawn { puts handler.class }
+        CR
+
+      findings = audit_crystal_source(source, boot_filter: true)
+      mt002 = findings.find { |f| f.rule_id == "MT002" && f.state_root.includes?("AssetsHandlerLike::@@cached_files") }
+      mt002.should_not be_nil
+    end
+  end
+
+  describe "P9.1: LockGraph resets held locks across spawn boundaries" do
+    it "does not report a false MT006 cycle through spawn while preserving same-fiber AB-BA detection" do
+      safe_spawn_source = <<-CR
+        require "sync/mutex"
+
+        class SessionLike
+          def initialize
+            @client_lock = Sync::Mutex.new
+            @msg_store_lock = Sync::Mutex.new
+            @count = 0
+          end
+
+          def client_attach
+            @client_lock.synchronize do
+              @msg_store_lock.synchronize { @count += 1 }
+            end
+          end
+
+          def publish
+            @msg_store_lock.synchronize do
+              ensure_loop
+            end
+          end
+
+          private def ensure_loop
+            spawn detach, name: "worker"
+          end
+
+          def detach
+            @client_lock.synchronize { @count += 1 }
+          end
+        end
+
+        s = SessionLike.new
+        spawn { s.client_attach }
+        spawn { s.publish }
+        CR
+
+      findings = audit_crystal_source(safe_spawn_source, extra_shared_roots: ["SessionLike"])
+      findings.select { |f| f.rule_id == "MT006" }.should be_empty
+    end
+  end
+
+  describe "P9.2: LockPropagation skips init-only helpers for 2-hop propagation" do
+    it "propagates @lock across append -> compact -> adopt when load is init-only" do
+      source = <<-CR
+        require "sync/mutex"
+
+        class LogLike
+          def initialize
+            @lock = Sync::Mutex.new
+            @mfile = 0
+            load_log
+          end
+
+          private def load_log
+            compact
+          end
+
+          def append(v : Int32)
+            @lock.synchronize do
+              compact
+            end
+          end
+
+          private def compact
+            adopt(1)
+          end
+
+          private def adopt(x : Int32)
+            @mfile = x
+          end
+        end
+
+        log = LogLike.new
+        spawn { log.append(1) }
+        spawn { log.append(2) }
+        CR
+
+      findings = audit_crystal_source(source, extra_shared_roots: ["LogLike"])
+      findings.select { |f| f.state_root == "LogLike#@mfile" }.should be_empty
+    end
+  end
+
+  describe "P9.3 & P9.4: Interprocedural boot dominator, concurrent callbacks, and --library-mode" do
+    it "suppresses Config#setup before server.listen while flagging captured Deque/Array in ws callback" do
+      source = <<-CR
+        require "deque"
+
+        class FakeServer
+          def listen
+            spawn { handle_forever }
+          end
+
+          def handle_forever
+          end
+        end
+
+        class ConfigLike
+          getter port : Int32
+          getter ready : Bool
+
+          def initialize
+            @port = 3000
+            @ready = false
+          end
+
+          def setup
+            @port = 8080
+            @ready = true
+          end
+        end
+
+        def ws(path : String, &block : String -> Nil)
+          block
+        end
+
+        def run_app(cfg : ConfigLike)
+          run_app(cfg, 8080)
+        end
+
+        def run_app(cfg : ConfigLike, port : Int32)
+          cfg.setup
+          srv = FakeServer.new
+          srv.listen
+        end
+
+        cfg = ConfigLike.new
+        messages = Deque(String).new
+        sockets = [] of String
+
+        ws "/" do |msg|
+          messages.push(msg)
+          messages.each { |m| puts m }
+          sockets.push(msg)
+          sockets.delete(msg)
+        end
+
+        run_app(cfg)
+        CR
+
+      findings = audit_crystal_source(source, boot_filter: true, extra_shared_roots: ["ConfigLike"])
+      findings.select { |f| f.state_root.starts_with?("ConfigLike#") }.should be_empty
+      findings.any? { |f| f.rule_id == "MT002" && f.state_root.ends_with?(":messages") }.should be_true
+      findings.any? { |f| f.rule_id == "MT002" && f.state_root.ends_with?(":sockets") }.should be_true
+    end
+
+    it "retains uncalled public methods when library_mode is enabled" do
+      source = <<-CR
+        class LibCache
+          def initialize
+            @entries = {} of String => Int32
+          end
+
+          def put(k : String, v : Int32)
+            @entries[k] = v
+          end
+
+          def get(k : String) : Int32?
+            @entries[k]?
+          end
+        end
+
+        c = LibCache.new
+        spawn { puts c.class }
+        CR
+
+      closed = audit_crystal_source(source, boot_filter: true, library_mode: false, extra_shared_roots: ["LibCache"])
+      closed.select { |f| f.state_root == "LibCache#@entries" }.should be_empty
+
+      lib_mode = audit_crystal_source(source, boot_filter: true, library_mode: true, extra_shared_roots: ["LibCache"])
+      lib_mode.any? { |f| f.rule_id == "MT002" && f.state_root == "LibCache#@entries" }.should be_true
+    end
+  end
+
+  describe "P9.5: Owner-locked sub-object confinement and fresh-local DTO precision" do
+    it "keeps strictly owner-locked sub-objects and fresh local DTOs non-shared" do
+      source = <<-CR
+        require "sync/mutex"
+
+        class CoreLike
+          property term : Int64
+          property votes : Array(Int32)
+
+          def initialize
+            @term = 0_i64
+            @votes = [] of Int32
+          end
+
+          def advance
+            @term += 1_i64
+            @votes << 1
+          end
+        end
+
+        class NodeLike
+          def initialize
+            @core_lock = Sync::Mutex.new
+            @core = CoreLike.new
+          end
+
+          private def step(&)
+            @core_lock.synchronize do
+              yield
+            end
+          end
+
+          def tick
+            step do
+              @core.advance
+            end
+          end
+        end
+
+        class RequestLike
+          property session : String
+
+          def initialize
+            @session = ""
+          end
+
+          def mark(s : String)
+            @session = s
+          end
+        end
+
+        class HandlerLike
+          def handle(s : String)
+            req = RequestLike.new
+            req.mark(s)
+            puts req.session
+          end
+        end
+
+        n = NodeLike.new
+        h = HandlerLike.new
+        spawn { n.tick }
+        spawn { h.handle("abc") }
+        CR
+
+      findings = audit_crystal_source(source, extra_shared_roots: ["NodeLike", "HandlerLike"])
+      findings.select { |f| f.state_root.starts_with?("CoreLike#") }.should be_empty
+      findings.select { |f| f.state_root.starts_with?("RequestLike#") }.should be_empty
     end
   end
 end

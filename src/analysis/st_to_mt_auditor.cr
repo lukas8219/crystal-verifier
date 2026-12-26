@@ -94,6 +94,8 @@ module CrystalVerifier::Analysis
     property assume_parallel_default : Bool
     property extra_shared_roots : Array(String)
     property use_default_shared_roots : Bool
+    property asymmetric_only : Bool
+    property library_mode : Bool
     property manifest : Frontend::Manifest?
 
     def initialize(
@@ -108,6 +110,8 @@ module CrystalVerifier::Analysis
       @assume_parallel_default : Bool = true,
       @extra_shared_roots : Array(String) = [] of String,
       @use_default_shared_roots : Bool = true,
+      @asymmetric_only : Bool = false,
+      @library_mode : Bool = false,
       @manifest : Frontend::Manifest? = nil,
     )
     end
@@ -346,17 +350,21 @@ module CrystalVerifier::Analysis
         use_default_shared_roots: @options.use_default_shared_roots,
       ).analyze
       mhp = MhpAnalyzer.new(@mod, escape, effective_shared_roots).analyze
-      imm = ImmutabilityAnalyzer.new(@mod).analyze
-      lp = LockPropagation.new(@mod)
-      inherited = lp.compute
-      yield_locks = lp.compute_yield_locks
-      confined_map = @options.manifest ? @options.manifest.not_nil!.confined : {} of String => Array(String)
-      conf = ConfinementAnalyzer.new(@mod, confined_map)
       exec_ctx = ExecutionContextAnalyzer.new(
         @mod,
         assume_parallel_default: @options.assume_parallel_default,
         shared_roots: effective_shared_roots,
       ).analyze
+      imm = ImmutabilityAnalyzer.new(@mod).analyze
+      skip_lock_callers = imm.init_only_helpers.dup
+      if @options.boot_filter
+        exec_ctx.boot_only_fns.each { |fid| skip_lock_callers << fid }
+      end
+      lp = LockPropagation.new(@mod)
+      inherited = lp.compute(skip_callers: skip_lock_callers)
+      yield_locks = lp.compute_yield_locks
+      confined_map = @options.manifest ? @options.manifest.not_nil!.confined : {} of String => Array(String)
+      conf = ConfinementAnalyzer.new(@mod, confined_map)
       region_res = RegionIsolation.new(@mod).analyze
 
       collect_all_accesses(escape, mhp, imm, inherited, yield_locks, conf, exec_ctx)
@@ -369,9 +377,15 @@ module CrystalVerifier::Analysis
       findings.concat(emit_region_findings(region_res))
       findings.concat(emit_monitor_lock_confinement_findings(exec_ctx, conf))
 
+      if @options.asymmetric_only
+        findings.select! { |f| !f.locks_on_write.empty? && f.locks_on_read.empty? }
+      end
+
       findings.sort_by! do |f|
+        asym_rank = (!f.locks_on_write.empty? && f.locks_on_read.empty?) ? 0 : 1
         {
           tier_rank(f.migration_tier),
+          asym_rank,
           f.rule_id,
           f.state_root,
           f.witness_write.file,
@@ -453,10 +467,7 @@ module CrystalVerifier::Analysis
       @mod.functions.each do |fn|
         next if fn.name == "initialize"
         is_main = fn.id == "<main>" || fn.is_main == true
-        if @options.boot_filter && exec_ctx.has_closed_world_main &&
-           trivial_setter?(fn) &&
-           !exec_ctx.called_fns.includes?(fn.id) &&
-           !exec_ctx.called_method_names.includes?(fn.name)
+        if !@options.library_mode && @options.boot_filter && exec_ctx.has_closed_world_main && !exec_ctx.live_fns.includes?(fn.id)
           next
         end
 
@@ -469,7 +480,9 @@ module CrystalVerifier::Analysis
                     end
         base_phase = if is_main
                        BootPhase::ConcurrentSteadyState
-                     elsif exec_ctx.has_closed_world_main && exec_ctx.has_barrier && exec_ctx.boot_only_fns.includes?(fn.id)
+                     elsif @options.boot_filter && imm.init_only_helpers.includes?(fn.id)
+                       BootPhase::PreConcurrencyBoot
+                     elsif @options.boot_filter && exec_ctx.has_closed_world_main && exec_ctx.has_barrier && exec_ctx.boot_only_fns.includes?(fn.id)
                        BootPhase::PreConcurrencyBoot
                      else
                        BootPhase::ConcurrentSteadyState
@@ -481,9 +494,10 @@ module CrystalVerifier::Analysis
         seen_yield_in_fn = false
         reported_mt005 = Set(String).new
 
-        if is_main
+        pre_indices = @options.boot_filter ? exec_ctx.pre_boot_stmt_indices_by_fn[fn.id]? : nil
+        if pre_indices && !pre_indices.empty? && exec_ctx.has_barrier
           fn.body.each_with_index do |stmt, idx|
-            stmt_phase = (exec_ctx.has_barrier && exec_ctx.pre_boot_stmt_indices.includes?(idx)) ? BootPhase::PreConcurrencyBoot : BootPhase::ConcurrentSteadyState
+            stmt_phase = pre_indices.includes?(idx) ? BootPhase::PreConcurrencyBoot : BootPhase::ConcurrentSteadyState
             seen_yield_in_fn = walk_stmt(
               fn: fn,
               stmt: stmt,
@@ -551,6 +565,7 @@ module CrystalVerifier::Analysis
       pre_yield : Hash(String, Array(YieldAccessRecord)),
       seen_yield : Bool,
       reported_mt005 : Set(String),
+      callback_locals : Set(String)? = nil,
     ) : Bool
       case stmt.kind
       when "sync"
@@ -560,7 +575,7 @@ module CrystalVerifier::Analysis
         next_locks = active_locks + [LockHold.new(norm_lock, mode)]
         local_seen = seen_yield
         stmt.body.each do |s|
-          local_seen = walk_stmt(fn, s, var_types, local_vars, next_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, local_seen, reported_mt005)
+          local_seen = walk_stmt(fn, s, var_types, local_vars, next_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, local_seen, reported_mt005, callback_locals)
         end
         return local_seen
       when "spawn"
@@ -569,7 +584,7 @@ module CrystalVerifier::Analysis
         spawn_pre = {} of String => Array(YieldAccessRecord)
         spawn_seen = false
         stmt.body.each do |s|
-          spawn_seen = walk_stmt(fn, s, var_types, local_vars, ([] of LockHold), BootPhase::ConcurrentSteadyState, spawn_ctxs, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, spawn_pre, spawn_seen, reported_mt005)
+          spawn_seen = walk_stmt(fn, s, var_types, local_vars, ([] of LockHold), BootPhase::ConcurrentSteadyState, spawn_ctxs, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, spawn_pre, spawn_seen, reported_mt005, callback_locals)
         end
         return seen_yield
       when "yield"
@@ -586,6 +601,11 @@ module CrystalVerifier::Analysis
         end
       when "assign", "ivar_assign"
         if target = stmt.target
+          if cb_locals = callback_locals
+            if !target.starts_with?('@') && !target.starts_with?('$') && !target.includes?('[')
+              cb_locals << target
+            end
+          end
           if target.starts_with?('@') || target.starts_with?('$')
             root_key, field_t = canonical_var_root(fn.owner, target, var_types)
             simple_scalar = simple_scalar_assign?(target, stmt.expr, field_t)
@@ -594,7 +614,7 @@ module CrystalVerifier::Analysis
           end
         end
         if expr = stmt.expr
-          seen_yield = walk_expr(fn, expr, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005)
+          seen_yield = walk_expr(fn, expr, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
         end
         return seen_yield
       when "expr"
@@ -614,20 +634,20 @@ module CrystalVerifier::Analysis
       end
 
       if cond = stmt.cond
-        seen_yield = walk_expr(fn, cond, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005)
+        seen_yield = walk_expr(fn, cond, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
       end
       if expr = stmt.expr
-        seen_yield = walk_expr(fn, expr, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005)
+        seen_yield = walk_expr(fn, expr, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
       end
       loop_flag = in_multi_iter || stmt.kind == "while"
       stmt.body.each do |s|
-        seen_yield = walk_stmt(fn, s, var_types, local_vars, active_locks, phase, contexts, loop_flag, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005)
+        seen_yield = walk_stmt(fn, s, var_types, local_vars, active_locks, phase, contexts, loop_flag, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
       end
       stmt.else_body.each do |s|
-        seen_yield = walk_stmt(fn, s, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005)
+        seen_yield = walk_stmt(fn, s, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
       end
       stmt.ensure_body.each do |s|
-        seen_yield = walk_stmt(fn, s, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005)
+        seen_yield = walk_stmt(fn, s, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
       end
       seen_yield
     end
@@ -651,6 +671,7 @@ module CrystalVerifier::Analysis
       pre_yield : Hash(String, Array(YieldAccessRecord)),
       seen_yield : Bool,
       reported_mt005 : Set(String),
+      callback_locals : Set(String)? = nil,
     ) : Bool
       # Detect `@cache ||= rhs` / `@@cache ||= rhs` lowered as BoolOr(ivar/cvar, block([assign ivar/cvar, ...])).
       if lazy_or = detect_or_lazy_memo(fn, expr, var_types)
@@ -661,30 +682,49 @@ module CrystalVerifier::Analysis
         return seen_yield || can_yield_rhs
       end
 
+      if expr.kind == "proc_literal" || (expr.kind == "call" && ExecutionContextAnalyzer::CONCURRENT_CALLBACK_METHODS.includes?(expr.name || ""))
+        if target = expr.target
+          seen_yield = walk_expr(fn, target, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
+        end
+        expr.args.each do |arg|
+          seen_yield = walk_expr(fn, arg, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
+        end
+        if blk = expr.inlined_block
+          cb_locals = callback_locals ? callback_locals.dup : Set(String).new
+          cb_ctxs = Set{default_ctx}
+          cb_pre = {} of String => Array(YieldAccessRecord)
+          cb_seen = false
+          blk.each do |s|
+            cb_seen = walk_stmt(fn, s, var_types, local_vars, ([] of LockHold), BootPhase::ConcurrentSteadyState, cb_ctxs, true, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, cb_pre, cb_seen, reported_mt005, cb_locals)
+          end
+        end
+        return seen_yield
+      end
+
       if expr.kind == "call" && expr.name == "spawn"
         spawn_ctx = infer_expr_spawn_ctx(expr, contexts, default_ctx)
         spawn_ctxs = Set{spawn_ctx}
         if target = expr.target
-          walk_expr(fn, target, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005)
+          walk_expr(fn, target, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
         end
         if blk = expr.inlined_block
           inner = (blk.size == 1 && blk.first.kind == "spawn") ? blk.first.body : blk
           spawn_pre = {} of String => Array(YieldAccessRecord)
           spawn_seen = false
           inner.each do |s|
-            spawn_seen = walk_stmt(fn, s, var_types, local_vars, ([] of LockHold), BootPhase::ConcurrentSteadyState, spawn_ctxs, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, spawn_pre, spawn_seen, reported_mt005)
+            spawn_seen = walk_stmt(fn, s, var_types, local_vars, ([] of LockHold), BootPhase::ConcurrentSteadyState, spawn_ctxs, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, spawn_pre, spawn_seen, reported_mt005, callback_locals)
           end
         end
         return seen_yield
       end
 
       if expr.kind == "call" && (blk = expr.inlined_block) && blk.size == 1 && blk.first.kind == "spawn"
-        walk_stmt(fn, blk.first, var_types, local_vars, ([] of LockHold), BootPhase::ConcurrentSteadyState, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, {} of String => Array(YieldAccessRecord), false, reported_mt005)
+        walk_stmt(fn, blk.first, var_types, local_vars, ([] of LockHold), BootPhase::ConcurrentSteadyState, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, {} of String => Array(YieldAccessRecord), false, reported_mt005, callback_locals)
         return seen_yield
       end
 
       if expr.kind == "call" && (blk = expr.inlined_block) && blk.size == 1 && blk.first.kind == "sync"
-        return walk_stmt(fn, blk.first, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005)
+        return walk_stmt(fn, blk.first, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
       end
 
       if expr.kind == "ivar" || expr.kind == "cvar" || expr.kind == "global"
@@ -700,7 +740,15 @@ module CrystalVerifier::Analysis
         mname = expr.name || ""
         recv = expr.target || (expr.kind == "prim" ? expr.args.first? : nil)
         if recv
-          if resolved = resolve_root_for_receiver(fn, recv, var_types, exec_ctx)
+          resolved = resolve_root_for_receiver(fn, recv, var_types, exec_ctx)
+          if !resolved && (cb_locals = callback_locals) && recv.kind == "var" && (vname = recv.name) && !cb_locals.includes?(vname) && !vname.starts_with?('%')
+            vt = resolve_expr_type(recv, var_types)
+            base_vt = EscapeAnalyzer.base_type_name(vt)
+            if UNSAFE_COLLECTIONS.includes?(base_vt)
+              resolved = {"#{fn.id}:#{vname}", vt}
+            end
+          end
+          if resolved
             root_key, field_t = resolved
             base = EscapeAnalyzer.base_type_name(field_t)
             is_col_write = COLLECTION_MUTATING_METHODS.includes?(mname)
@@ -719,13 +767,13 @@ module CrystalVerifier::Analysis
               record_access(root_key, field_t, is_write: is_ssl_w, is_lazy_memo: false, rhs_can_yield: false, is_simple_scalar: false, is_collection_op: false, is_string_cache: false, is_ssl_read: is_ssl_r, is_ssl_write: is_ssl_w, locks: active_locks, phase: phase, contexts: contexts, fn: fn, span: expr.span, in_multi_iter: in_multi_iter, escape: escape, mhp: mhp, imm: imm, conf: conf)
             end
           else
-            seen_yield = walk_expr(fn, recv, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005)
+            seen_yield = walk_expr(fn, recv, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
           end
         end
 
         start_idx = expr.target.nil? && expr.kind == "prim" ? 1 : 0
         expr.args[start_idx..]?.try &.each do |arg|
-          seen_yield = walk_expr(fn, arg, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005)
+          seen_yield = walk_expr(fn, arg, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
         end
 
         if blk = expr.inlined_block
@@ -733,7 +781,7 @@ module CrystalVerifier::Analysis
           blk_locks = extra.empty? ? active_locks : active_locks + extra.map { |l| LockHold.new(l, "exclusive") }
           blk_multi = in_multi_iter || ExecutionContextAnalyzer::MULTI_ITER_METHODS.includes?(mname)
           blk.each do |s|
-            seen_yield = walk_stmt(fn, s, var_types, local_vars, blk_locks, phase, contexts, blk_multi, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005)
+            seen_yield = walk_stmt(fn, s, var_types, local_vars, blk_locks, phase, contexts, blk_multi, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
           end
         end
 
@@ -749,14 +797,14 @@ module CrystalVerifier::Analysis
       end
 
       if target = expr.target
-        seen_yield = walk_expr(fn, target, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005)
+        seen_yield = walk_expr(fn, target, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
       end
       expr.args.each do |arg|
-        seen_yield = walk_expr(fn, arg, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005)
+        seen_yield = walk_expr(fn, arg, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
       end
       if blk = expr.inlined_block
         blk.each do |s|
-          seen_yield = walk_stmt(fn, s, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005)
+          seen_yield = walk_stmt(fn, s, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
         end
       end
       seen_yield
@@ -795,7 +843,7 @@ module CrystalVerifier::Analysis
         return if !escape.shared_type?(owner) && !escape.shared_ivar?(owner, ivar)
         return if !mhp.may_race_ivar?(owner, ivar)
         return if is_collection_op && imm.readonly_collection?(owner, ivar)
-        if !is_lazy_memo && imm.effectively_immutable?(owner, ivar)
+        if !is_lazy_memo && !is_collection_op && imm.effectively_immutable?(owner, ivar)
           return
         end
       end
@@ -907,8 +955,9 @@ module CrystalVerifier::Analysis
         next if raw_accs.empty?
 
         # Rule C1: Pre-Spawn Boot Phase Dominator Filter
-        steady_writes = raw_accs.any? { |a| a.is_write && a.phase == BootPhase::ConcurrentSteadyState }
-        accs = if @options.boot_filter && !steady_writes
+        # PreConcurrencyBoot accesses execute strictly prior to any concurrency barrier
+        # and cannot race with ConcurrentSteadyState accesses.
+        accs = if @options.boot_filter
                  raw_accs.select { |a| a.phase == BootPhase::ConcurrentSteadyState }
                else
                  raw_accs
@@ -931,8 +980,10 @@ module CrystalVerifier::Analysis
         writes.each do |w|
           accs.each do |c|
             next if protected_pair?(w, c)
-            # A single access site only conflicts with itself if executed by multiple parallel instances.
-            if w.site_key == c.site_key && !w.in_multi_iter && accs.size == 1 && !w.is_lazy_memo
+            # A single access site only conflicts with itself if executed by multiple parallel instances
+            # or when mutating a class/global collection across concurrent steady-state calls.
+            is_global_collection_write = w.is_collection_op && (state_root.includes?("::@@") || state_root.starts_with?('$'))
+            if w.site_key == c.site_key && !w.in_multi_iter && accs.size == 1 && !w.is_lazy_memo && !is_global_collection_write
               next
             end
             # Avoid self-pairing when another distinct conflicting site exists (handled in selection below).
@@ -1139,15 +1190,49 @@ module CrystalVerifier::Analysis
     ) : Array(ClusteredFinding)
       findings = [] of ClusteredFinding
       mon_diags = MonitorAnalyzer.audit(@mod, manifest: @options.manifest)
-      lock_diags = LockGraph.analyze(@mod)
+      lg = LockGraph.new(@mod)
+      lg.build
       conf_diags = conf.audit
 
-      (mon_diags + lock_diags + conf_diags).each do |d|
+      lg.cycles.each do |cycle|
+        classes = cycle.nodes.map(&.class_name).reject(&.empty?).uniq
+        state_root = if classes.size == 1
+                       "#{classes.first}##{cycle.nodes.map(&.lock_name).join(" -> ")}"
+                     else
+                       cycle.trace
+                     end
+        first_edge = cycle.edges.first?
+        last_edge = cycle.edges.last?
+        w_span = first_edge.try(&.span) || cycle.span
+        c_span = last_edge.try(&.span) || cycle.span
+        w_method = first_edge.try { |e| e.function_id.split('@', 2).first.split('#').last.split('.').last } || "<cycle>"
+        c_method = last_edge.try { |e| (e.via_call || e.function_id).split('@', 2).first.split('#').last.split('.').last } || w_method
+        w_site = WitnessSite.new(normalize_file(w_span.file), w_span.line, w_method)
+        c_site = WitnessSite.new(normalize_file(c_span.file), c_span.line, c_method)
+        cycle_locks = cycle.nodes.map(&.lock_name).uniq.sort
+        fp = StToMtAuditor.compute_fingerprint("MT006", TIER1_PARALLEL, state_root, w_method, c_method)
+        findings << ClusteredFinding.new(
+          repo: @options.repo,
+          commit: @options.commit,
+          fingerprint: fp,
+          rule_id: "MT006",
+          migration_tier: TIER1_PARALLEL,
+          state_root: state_root,
+          context_mode: "Parallel",
+          locks_on_write: cycle_locks,
+          locks_on_read: cycle_locks,
+          effects: ["SharedMut"],
+          witness_write: w_site,
+          witness_conflict: c_site,
+          suppressed_sites_count: 0,
+          suggested_fix: "Enforce a strict global lock acquisition order across `Sync::Mutex` instances to eliminate the AB-BA deadlock cycle.",
+        )
+      end
+
+      (mon_diags + conf_diags).each do |d|
         short_id, tier, fix = case d.code
                               when MonitorAnalyzer::CODE_REENTRANT_HOLD
                                 {"MT005", TIER3_COOPERATIVE, "Release the reentrant lock before calling external callbacks, or restructure to a non-reentrant `Sync::Mutex`."}
-                              when LockGraph::CODE_LOCK_ORDER_CYCLE
-                                {"MT006", TIER1_PARALLEL, "Enforce a strict global lock acquisition order across `Sync::Mutex` instances to eliminate the AB-BA deadlock cycle."}
                               when MonitorAnalyzer::CODE_UNGUARDED_FIELD
                                 {"MT007", TIER1_PARALLEL, "Acquire the declared `@[GuardedBy]` lock using `Sync::Mutex#synchronize` before accessing this field."}
                               when ConfinementAnalyzer::CODE_CONFINEMENT_BREACH

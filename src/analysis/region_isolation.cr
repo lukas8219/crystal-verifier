@@ -1,5 +1,6 @@
 require "../cir"
 require "./escape_analyzer"
+require "./lock_graph"
 
 module CrystalVerifier::Analysis
   enum RegionStatus
@@ -14,7 +15,8 @@ module CrystalVerifier::Analysis
     origin_var : String,
     type_name : String,
     transfer_site : CIR::Span? = nil,
-    transfer_kind : String = "" do
+    transfer_kind : String = "",
+    guard_locks : Set(String)? = nil do
     def join(other : RegionStateInfo) : RegionStateInfo
       return self if self == other
       case {status, other.status}
@@ -35,6 +37,25 @@ module CrystalVerifier::Analysis
         self
       when {_, RegionStatus::EscapedGlobal}
         other
+      when {RegionStatus::Transferred, RegionStatus::Transferred}
+        if transfer_kind == "spawn" && other.transfer_kind == "spawn"
+          merged_locks = if (la = guard_locks) && (lb = other.guard_locks)
+                           inter = la & lb
+                           inter.empty? ? nil : inter
+                         else
+                           nil
+                         end
+          RegionStateInfo.new(
+            RegionStatus::Transferred,
+            origin_var,
+            type_name.empty? ? other.type_name : type_name,
+            transfer_site || other.transfer_site,
+            transfer_kind,
+            merged_locks,
+          )
+        else
+          self
+        end
       when {RegionStatus::Transferred, _}
         self
       when {_, RegionStatus::Transferred}
@@ -672,6 +693,8 @@ module CrystalVerifier::Analysis
       end
       collect_spawn_captures_stmts(body, var_types, spawn_locals, captured)
 
+      capture_locks = collect_spawn_capture_locks(expr, body)
+
       seen = Set(String).new
       captured.each do |vname, tname, _|
         next if seen.includes?(vname)
@@ -681,7 +704,78 @@ module CrystalVerifier::Analysis
         # the field level by RacerD with full lock / ExecutionContext precision.
         next unless mutable_container_or_buffer?(tname)
         record_raw_transfer(fn, vname, tname, spawn_span, "spawn", reported_raw, result)
-        transfer_var(fn, vname, tname, spawn_span, "spawn", env, active_locks, emit_violations, reported_regions, result)
+        guard_locks = capture_locks[vname]? || Set(String).new
+        transfer_var(fn, vname, tname, spawn_span, "spawn", env, active_locks, emit_violations, reported_regions, result, spawn_guard_locks: guard_locks)
+      end
+    end
+
+    private def collect_spawn_capture_locks(expr : CIR::Expr?, body : Array(CIR::Stmt)) : Hash(String, Set(String))
+      lock_map = {} of String => Set(String)
+      spawn_locals = Set(String).new
+      if e = expr
+        walk_spawn_locks_expr(e, [] of String, spawn_locals, lock_map)
+      end
+      walk_spawn_locks_stmts(body, [] of String, spawn_locals, lock_map)
+      lock_map
+    end
+
+    private def walk_spawn_locks_stmts(
+      stmts : Array(CIR::Stmt),
+      held_locks : Array(String),
+      spawn_locals : Set(String),
+      lock_map : Hash(String, Set(String)),
+    ) : Nil
+      stmts.each do |stmt|
+        if stmt.kind == "sync"
+          raw = (stmt.lock_name || "@lock").strip
+          next_locks = if !spawn_locals.includes?(raw)
+                         held_locks + [LockGraph.normalize_lock_name(raw)]
+                       else
+                         held_locks
+                       end
+          walk_spawn_locks_stmts(stmt.body, next_locks, spawn_locals, lock_map)
+          next
+        end
+        if stmt.kind == "assign" && (target = stmt.target) && !target.starts_with?('@') && !target.starts_with?('$')
+          if expr = stmt.expr
+            walk_spawn_locks_expr(expr, held_locks, spawn_locals, lock_map)
+          end
+          spawn_locals << target
+          next
+        end
+        walk_spawn_locks_expr(stmt.cond.not_nil!, held_locks, spawn_locals, lock_map) if stmt.cond
+        walk_spawn_locks_expr(stmt.expr.not_nil!, held_locks, spawn_locals, lock_map) if stmt.expr
+        walk_spawn_locks_stmts(stmt.body, held_locks, spawn_locals, lock_map)
+        walk_spawn_locks_stmts(stmt.else_body, held_locks, spawn_locals, lock_map)
+        walk_spawn_locks_stmts(stmt.ensure_body, held_locks, spawn_locals, lock_map)
+      end
+    end
+
+    private def walk_spawn_locks_expr(
+      expr : CIR::Expr,
+      held_locks : Array(String),
+      spawn_locals : Set(String),
+      lock_map : Hash(String, Set(String)),
+    ) : Nil
+      if expr.kind == "var" && (name = expr.name)
+        unless spawn_locals.includes?(name)
+          cur = held_locks.to_set
+          if existing = lock_map[name]?
+            lock_map[name] = existing & cur
+          else
+            lock_map[name] = cur
+          end
+        end
+        return
+      end
+      if expr.kind == "call" && (blk = expr.inlined_block) && blk.size == 1 && blk.first.kind == "sync"
+        walk_spawn_locks_stmts(blk, held_locks, spawn_locals, lock_map)
+        return
+      end
+      walk_spawn_locks_expr(expr.target.not_nil!, held_locks, spawn_locals, lock_map) if expr.target
+      expr.args.each { |a| walk_spawn_locks_expr(a, held_locks, spawn_locals, lock_map) }
+      if blk = expr.inlined_block
+        walk_spawn_locks_stmts(blk, held_locks, spawn_locals, lock_map)
       end
     end
 
@@ -696,16 +790,29 @@ module CrystalVerifier::Analysis
       emit_violations : Bool,
       reported_regions : Set(Int32),
       result : RegionIsolationResult,
+      spawn_guard_locks : Set(String) = Set(String).new,
     ) : Nil
-      return unless active_locks.empty?
+      if kind != "spawn"
+        return unless active_locks.empty?
+      end
       rid = env.var_region[var_name]? || env.ensure_var_region(var_name, type_name, RegionStatus::Disconnected)
       r = env.find(rid)
       st = env.state_of(r) || RegionStateInfo.new(RegionStatus::Disconnected, var_name, type_name)
+      norm_guards : Set(String)? = (kind == "spawn" && !spawn_guard_locks.empty?) ? spawn_guard_locks : nil
 
       case st.status
       when RegionStatus::Disconnected
-        env.set_state(r, RegionStateInfo.new(RegionStatus::Transferred, st.origin_var, st.type_name.empty? ? type_name : st.type_name, site, kind))
+        env.set_state(r, RegionStateInfo.new(RegionStatus::Transferred, st.origin_var, st.type_name.empty? ? type_name : st.type_name, site, kind, norm_guards))
       when RegionStatus::Transferred
+        if kind == "spawn" && st.transfer_kind == "spawn"
+          if (prev_locks = st.guard_locks) && !spawn_guard_locks.empty?
+            shared = prev_locks & spawn_guard_locks
+            unless shared.empty?
+              env.set_state(r, RegionStateInfo.new(RegionStatus::Transferred, st.origin_var, st.type_name.empty? ? type_name : st.type_name, st.transfer_site || site, kind, shared))
+              return
+            end
+          end
+        end
         prev = st.transfer_site || site
         env.set_state(r, RegionStateInfo.new(RegionStatus::RacyAfterTransfer, st.origin_var, st.type_name, prev, st.transfer_kind))
         if emit_violations && !reported_regions.includes?(r)
@@ -732,13 +839,18 @@ module CrystalVerifier::Analysis
       reported_regions : Set(Int32),
       result : RegionIsolationResult,
     ) : Nil
-      return unless active_locks.empty?
       rid = env.var_region[var_name]?
       return unless rid
       r = env.find(rid)
       st = env.state_of(r)
       return unless st
       return unless st.status == RegionStatus::Transferred
+
+      if st.transfer_kind == "spawn" && (prev_locks = st.guard_locks) && !active_locks.empty?
+        held = active_locks.map { |l| LockGraph.normalize_lock_name(l) }.to_set
+        return unless (prev_locks & held).empty?
+      end
+      return unless active_locks.empty?
 
       prev = st.transfer_site || use_span
       env.set_state(r, RegionStateInfo.new(RegionStatus::RacyAfterTransfer, st.origin_var, st.type_name, prev, st.transfer_kind))

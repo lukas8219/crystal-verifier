@@ -1,0 +1,219 @@
+require "../spec_helper"
+require "file_utils"
+require "../../src/frontend"
+require "../../src/analysis/bug_hunter"
+
+private def hunt_source(source : String, library_mode : Bool = true) : Array(CrystalVerifier::Analysis::BugFinding)
+  dir = File.tempname("cv_bh_")
+  FileUtils.mkdir_p(dir)
+  path = File.join(dir, "app.cr")
+  File.write(path, source)
+  begin
+    analysis = CrystalVerifier::Frontend.analyze_closed_world(path)
+    mod = CrystalVerifier::Frontend::CirDumper.new(analysis).dump
+    CrystalVerifier::Analysis::BugHunter.new(mod, repo: "bh_spec", commit: "0", root_dir: dir, library_mode: library_mode).hunt
+  ensure
+    FileUtils.rm_rf(dir)
+  end
+end
+
+describe CrystalVerifier::Analysis::BugHunter do
+  it "BUG001: flags unchecked division by zero and stays quiet when guarded" do
+    source = <<-CR
+      def unsafe_div(a : Int32, b : Int32) : Int32
+        a // b
+      end
+
+      def safe_div(a : Int32, b : Int32) : Int32
+        return 0 if b == 0
+        a // b
+      end
+
+      def safe_const_div(a : Int32) : Int32
+        a // 2
+      end
+
+      PAGE_SIZE = 4096
+
+      def safe_const_ref_div(a : Int32) : Int32
+        a // PAGE_SIZE
+      end
+
+      def safe_ternary_div(total : UInt64, count : UInt64) : UInt64
+        count.zero? ? 0_u64 : total // count
+      end
+
+      def safe_negated_lte_div(cap : Int32, delay : Int32) : Int32
+        return 0 if delay <= 0
+        cap // delay
+      end
+
+      def safe_string_format(name : String) : String
+        "hello %s" % name
+      end
+
+      puts unsafe_div(10, 2)
+      puts safe_div(10, 2)
+      puts safe_const_div(10)
+      puts safe_const_ref_div(8192)
+      puts safe_ternary_div(100_u64, 0_u64)
+      puts safe_negated_lte_div(100, 0)
+      puts safe_string_format("world")
+      CR
+
+    findings = hunt_source(source)
+    bugs = findings.select { |f| f.rule_id == "BUG001" }
+    bugs.any? { |f| f.method == "unsafe_div" }.should be_true
+    bugs.any? { |f| f.method == "safe_div" }.should be_false
+    bugs.any? { |f| f.method == "safe_const_div" }.should be_false
+    bugs.any? { |f| f.method == "safe_const_ref_div" }.should be_false
+    bugs.any? { |f| f.method == "safe_ternary_div" }.should be_false
+    bugs.any? { |f| f.method == "safe_negated_lte_div" }.should be_false
+    bugs.any? { |f| f.method == "safe_string_format" }.should be_false
+  end
+
+  it "BUG002: flags unguarded .not_nil! and TOCTOU yield-between-check-and-not_nil!" do
+    source = <<-CR
+      class Holder
+        @val : String? = nil
+
+        def unsafe_read : String
+          @val.not_nil!
+        end
+
+        def safe_local(x : String?) : String
+          return "" if x.nil?
+          x.not_nil!
+        end
+
+        def toctou_read : String
+          return "" if @val.nil?
+          Fiber.yield
+          @val.not_nil!
+        end
+      end
+
+      h = Holder.new
+      puts h.unsafe_read
+      puts h.safe_local("ok")
+      puts h.toctou_read
+      CR
+
+    findings = hunt_source(source)
+    bugs = findings.select { |f| f.rule_id == "BUG002" }
+    bugs.any? { |f| f.method == "unsafe_read" || f.method == "toctou_read" }.should be_true
+    bugs.any? { |f| f.method == "safe_local" }.should be_false
+  end
+
+  it "BUG003: flags unguarded narrowing cast and stays quiet when range-checked" do
+    source = <<-CR
+      def unsafe_cast(x : Int64) : UInt16
+        x.to_u16
+      end
+
+      def safe_cast(x : Int64) : UInt16
+        return 0_u16 if x < 0
+        if x <= 65535
+          x.to_u16
+        else
+          0_u16
+        end
+      end
+
+      puts unsafe_cast(100_i64)
+      puts safe_cast(100_i64)
+      CR
+
+    findings = hunt_source(source)
+    bugs = findings.select { |f| f.rule_id == "BUG003" }
+    bugs.any? { |f| f.method == "unsafe_cast" }.should be_true
+    bugs.any? { |f| f.method == "safe_cast" }.should be_false
+  end
+
+  it "BUG004: flags blocking/yielding call under Sync::Mutex#synchronize" do
+    source = <<-CR
+      require "sync/mutex"
+
+      class Service
+        def initialize
+          @mu = Sync::Mutex.new
+          @mu2 = Sync::Mutex.new
+          @ch = Channel(Int32).new(1)
+        end
+
+        def bad_wait
+          @mu.synchronize do
+            sleep 1.millisecond
+          end
+        end
+
+        def bad_fiber_yield
+          @mu2.synchronize do
+            Fiber.yield
+          end
+        end
+
+        def with_lock(&)
+          @mu.synchronize do
+            yield
+          end
+        end
+
+        def good_work : Int32
+          @mu.synchronize do
+            1 + 2
+          end
+        end
+      end
+
+      s = Service.new
+      s.bad_wait
+      s.bad_fiber_yield
+      puts s.with_lock { 42 }
+      puts s.good_work
+      CR
+
+    findings = hunt_source(source)
+    bugs = findings.select { |f| f.rule_id == "BUG004" }
+    bugs.any? { |f| f.method == "bad_wait" }.should be_true
+    bugs.any? { |f| f.method == "bad_fiber_yield" }.should be_true
+    bugs.any? { |f| f.method == "with_lock" }.should be_false
+    bugs.any? { |f| f.method == "good_work" }.should be_false
+  end
+
+  it "BUG005: flags explicit mutex.lock without ensure unlock" do
+    source = <<-CR
+      require "sync/mutex"
+
+      class Locker
+        def initialize
+          @mu = Sync::Mutex.new
+        end
+
+        def bad_lock
+          @mu.lock
+          puts "work"
+          @mu.unlock
+        end
+
+        def good_lock
+          @mu.lock
+          begin
+            puts "work"
+          ensure
+            @mu.unlock
+          end
+        end
+      end
+
+      l = Locker.new
+      l.bad_lock
+      l.good_lock
+      CR
+
+    findings = hunt_source(source)
+    bugs = findings.select { |f| f.rule_id == "BUG005" }
+    bugs.any? { |f| f.method == "bad_lock" }.should be_true
+    bugs.any? { |f| f.method == "good_lock" }.should be_false
+  end
+end

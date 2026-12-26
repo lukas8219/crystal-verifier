@@ -26,8 +26,10 @@ module CrystalVerifier::Analysis
     getter fn_can_yield : Set(String)
     getter getter_roots : Hash(Tuple(String, String), Tuple(String, String))
     getter pre_boot_stmt_indices : Set(Int32)
+    getter pre_boot_stmt_indices_by_fn : Hash(String, Set(Int32))
     getter called_fns : Set(String)
     getter called_method_names : Set(String)
+    getter live_fns : Set(String)
 
     def initialize(
       @has_closed_world_main : Bool = false,
@@ -40,8 +42,10 @@ module CrystalVerifier::Analysis
       @fn_can_yield : Set(String) = Set(String).new,
       @getter_roots : Hash(Tuple(String, String), Tuple(String, String)) = {} of Tuple(String, String) => Tuple(String, String),
       @pre_boot_stmt_indices : Set(Int32) = Set(Int32).new,
+      @pre_boot_stmt_indices_by_fn : Hash(String, Set(Int32)) = {} of String => Set(Int32),
       @called_fns : Set(String) = Set(String).new,
       @called_method_names : Set(String) = Set(String).new,
+      @live_fns : Set(String) = Set(String).new,
     )
     end
 
@@ -70,6 +74,22 @@ module CrystalVerifier::Analysis
       "map", "upto", "downto", "step", "loop",
     }
 
+    CONCURRENT_CALLBACK_METHODS = Set{
+      "ws", "get", "post", "put", "delete", "patch", "options", "head",
+      "add_route", "before_all", "after_all", "before_get", "before_post",
+      "on_message", "on_close", "on_ping", "on_pong", "on_binary", "trap",
+    }
+
+    LIVE_ROOT_METHOD_NAMES = Set{
+      "initialize", "finalize", "call", "handle", "run", "perform", "start",
+      "receive", "on_message", "on_close", "on_ping", "on_pong", "on_binary",
+      "to_json", "to_s", "inspect", "hash", "==", "<=>",
+    }
+
+    HTTP_HANDLER_HOOK_NAMES = Set{"call", "serve_file", "file_info", "add_cache_headers"}
+    IO_HOOK_NAMES           = Set{"read", "write", "flush", "close", "rewind", "pos", "pos=", "seek", "size"}
+    DYNAMIC_FALLBACK_TYPES  = Set{"Unknown", "Object", "Reference", "Value", "Class"}
+
     def initialize(
       @mod : CIR::Module,
       @assume_parallel_default : Bool = true,
@@ -79,8 +99,18 @@ module CrystalVerifier::Analysis
       @funcs_by_id = {} of String => CIR::Function
       @funcs_by_owner_and_name = {} of Tuple(String, String) => Array(CIR::Function)
       @funcs_by_name = {} of String => Array(CIR::Function)
+      @parents_map = {} of String => Array(String)
+      @descendants = {} of String => Array(String)
 
-      @mod.types.each { |td| @types_by_name[td.name] = td }
+      @mod.types.each do |td|
+        @types_by_name[td.name] = td
+        if parents = td.parents
+          @parents_map[td.name] = parents
+          parents.each do |p|
+            (@descendants[p] ||= [] of String) << td.name
+          end
+        end
+      end
       @mod.functions.each do |fn|
         @funcs_by_id[fn.id] = fn
         (@funcs_by_owner_and_name[{fn.owner, fn.name}] ||= [] of CIR::Function) << fn
@@ -99,6 +129,7 @@ module CrystalVerifier::Analysis
       fn_multi = Set(String).new
       concurrent_reachable = Set(String).new
       boot_reachable = Set(String).new
+      pre_boot_by_fn = {} of String => Set(Int32)
       pre_boot_indices = Set(Int32).new
       has_barrier = false
 
@@ -110,30 +141,26 @@ module CrystalVerifier::Analysis
       if main_fn
         # Compute which functions transitively contain a concurrency barrier.
         fn_has_barrier = compute_fn_has_barrier(fn_callees)
+        has_barrier = fn_has_barrier.includes?(main_fn.id) || !fn_has_barrier.empty?
 
-        first_barrier_idx : Int32? = nil
-        main_fn.body.each_with_index do |stmt, idx|
-          if stmt_is_barrier?(stmt, fn_has_barrier, main_fn)
-            first_barrier_idx = idx
-            break
-          end
-        end
-
-        has_barrier = !first_barrier_idx.nil? || fn_has_barrier.any? { |id| id != main_fn.id }
-        var_types = collect_var_types(main_fn)
-
-        if bidx = first_barrier_idx
-          main_fn.body.each_with_index do |stmt, idx|
-            if idx < bidx
-              pre_boot_indices << idx
-              collect_callees_from_stmt(main_fn, stmt, var_types, boot_reachable)
-            else
-              collect_callees_from_stmt(main_fn, stmt, var_types, concurrent_reachable)
-              walk_context_stmt(main_fn, stmt, var_types, current_ctx: default_ctx, in_loop: false, default_ctx: default_ctx, fn_contexts: fn_contexts, fn_multi: fn_multi, spawned_callees: concurrent_reachable)
-            end
+        if fn_has_barrier.includes?(main_fn.id)
+          visited_boot = Set(String).new
+          partition_boot_chain(
+            fn: main_fn,
+            fn_has_barrier: fn_has_barrier,
+            pre_boot_by_fn: pre_boot_by_fn,
+            boot_reachable: boot_reachable,
+            concurrent_reachable: concurrent_reachable,
+            fn_contexts: fn_contexts,
+            fn_multi: fn_multi,
+            default_ctx: default_ctx,
+            visited: visited_boot,
+          )
+          if main_pre = pre_boot_by_fn[main_fn.id]?
+            pre_boot_indices = main_pre
           end
         else
-          # No barrier in <main>; still inspect every function for spawns.
+          # No barrier in <main>; still inspect every function for spawns and concurrent callbacks.
           @mod.functions.each do |fn|
             next if fn.name == "initialize"
             vt = collect_var_types(fn)
@@ -143,7 +170,7 @@ module CrystalVerifier::Analysis
           end
         end
 
-        # Also inspect non-main functions for nested spawns so barriers inside helpers propagate.
+        # Also inspect non-main functions for nested spawns/callbacks so barriers inside helpers propagate.
         @mod.functions.each do |fn|
           next if fn.id == main_fn.id || fn.name == "initialize"
           vt = collect_var_types(fn)
@@ -176,6 +203,7 @@ module CrystalVerifier::Analysis
         callees.each { |cid| called_fns << cid }
       end
       called_method_names = collect_all_called_method_names
+      live_fns = compute_live_fns(fn_contexts, fn_callees)
 
       ExecutionContextResult.new(
         has_closed_world_main: !main_fn.nil?,
@@ -188,9 +216,141 @@ module CrystalVerifier::Analysis
         fn_can_yield: fn_can_yield,
         getter_roots: getter_roots,
         pre_boot_stmt_indices: pre_boot_indices,
+        pre_boot_stmt_indices_by_fn: pre_boot_by_fn,
         called_fns: called_fns,
         called_method_names: called_method_names,
+        live_fns: live_fns,
       )
+    end
+
+    private def compute_live_fns(
+      fn_contexts : Hash(String, Set(ContextInstance)),
+      fn_callees : Hash(String, Set(String)),
+    ) : Set(String)
+      live = Set(String).new
+      @mod.functions.each do |fn|
+        parents = fn.owner.empty? ? nil : @parents_map[fn.owner]?
+        is_http_handler_hook = HTTP_HANDLER_HOOK_NAMES.includes?(fn.name) &&
+                               (parents.try(&.any? { |p| p == "HTTP::Handler" || p == "HTTP::StaticFileHandler" }) || false)
+        is_io_hook = IO_HOOK_NAMES.includes?(fn.name) &&
+                     (parents.try(&.includes?("IO")) || false)
+        if fn.id == "<main>" ||
+           fn.is_main == true ||
+           LIVE_ROOT_METHOD_NAMES.includes?(fn.name) ||
+           is_http_handler_hook ||
+           is_io_hook ||
+           fn.name.starts_with?("on_") ||
+           fn_contexts.has_key?(fn.id)
+          live << fn.id
+        end
+      end
+
+      # Transitively follow direct edges and untyped calls made ONLY by live functions.
+      queue = live.to_a
+      seen_untyped_names = Set(String).new
+      while cur = queue.pop?
+        if callees = fn_callees[cur]?
+          callees.each do |cid|
+            if live.add?(cid)
+              queue << cid
+            end
+          end
+        end
+        if cur_fn = @funcs_by_id[cur]?
+          collect_untyped_calls_for_fn(cur_fn).each do |mname|
+            next unless seen_untyped_names.add?(mname)
+            if targets = @funcs_by_name[mname]?
+              targets.each do |target_fn|
+                if live.add?(target_fn.id)
+                  queue << target_fn.id
+                end
+              end
+            end
+          end
+        end
+      end
+      live
+    end
+
+    private def collect_untyped_calls_for_fn(fn : CIR::Function) : Set(String)
+      names = Set(String).new
+      vt = collect_var_types(fn)
+      fn.body.each { |s| collect_untyped_calls_from_stmt(fn, s, vt, names) }
+      fn.calls.each do |c|
+        next unless resolve_call_string(c).empty?
+        base = c.split('@', 2).first
+        if idx = base.rindex('#')
+          owner = EscapeAnalyzer.base_type_name(base[0...idx].sub(/\.class\z/, ""))
+          mname = base[(idx + 1)..]
+          names << mname if !mname.empty? && untyped_owner?(owner)
+        elsif idx = base.rindex('.')
+          owner = EscapeAnalyzer.base_type_name(base[0...idx].sub(/\.class\z/, ""))
+          mname = base[(idx + 1)..]
+          names << mname if !mname.empty? && untyped_owner?(owner)
+        else
+          names << base unless base.empty?
+        end
+      end
+      names
+    end
+
+    private def untyped_owner?(owner : String) : Bool
+      return true if owner.empty? || DYNAMIC_FALLBACK_TYPES.includes?(owner)
+      !owner[0].uppercase?
+    end
+
+    private def typed_receiver_expr?(tgt : CIR::Expr, var_types : Hash(String, String)) : Bool
+      rt = resolve_expr_type(tgt, var_types)
+      if !rt.empty?
+        non_nil = EscapeAnalyzer.unwrap_union_members(rt).reject { |m| m.empty? || m == "Nil" }
+        if !non_nil.empty? && non_nil.all? do |m|
+             base = EscapeAnalyzer.base_type_name(m).sub(/\.class\z/, "")
+             !untyped_owner?(base)
+           end
+          return true
+        end
+      end
+      if tgt.kind == "const"
+        return true
+      end
+      if tname = tgt.name
+        base = EscapeAnalyzer.base_type_name(tname).sub(/\.class\z/, "")
+        return true unless untyped_owner?(base)
+      end
+      false
+    end
+
+    private def collect_untyped_calls_from_stmt(fn : CIR::Function, stmt : CIR::Stmt, var_types : Hash(String, String), names : Set(String)) : Nil
+      collect_untyped_calls_from_expr(fn, stmt.cond.not_nil!, var_types, names) if stmt.cond
+      collect_untyped_calls_from_expr(fn, stmt.expr.not_nil!, var_types, names) if stmt.expr
+      stmt.body.each { |s| collect_untyped_calls_from_stmt(fn, s, var_types, names) }
+      stmt.else_body.each { |s| collect_untyped_calls_from_stmt(fn, s, var_types, names) }
+      stmt.ensure_body.each { |s| collect_untyped_calls_from_stmt(fn, s, var_types, names) }
+    end
+
+    private def collect_untyped_calls_from_expr(fn : CIR::Function, expr : CIR::Expr, var_types : Hash(String, String), names : Set(String)) : Nil
+      if expr.kind == "call" && (mname = expr.name) && !mname.empty?
+        if resolve_expr_targets(fn, expr, mname, var_types).empty?
+          # Only treat unresolved calls as dynamic/untyped when the receiver is genuinely untyped
+          # (e.g., stdlib `Array#clear` or `Hash#clear` should not revive `Config#clear`).
+          typed_recv = if tgt = expr.target
+                         typed_receiver_expr?(tgt, var_types)
+                       else
+                         false
+                       end
+          names << mname unless typed_recv
+        end
+      elsif expr.kind == "unsupported" && (ename = expr.name) && ename.includes?("ProcPointer")
+        if raw = expr.value.try(&.as_s?)
+          mname = raw.split('.').last.strip
+          names << mname unless mname.empty?
+        end
+      end
+      collect_untyped_calls_from_expr(fn, expr.target.not_nil!, var_types, names) if expr.target
+      expr.args.each { |a| collect_untyped_calls_from_expr(fn, a, var_types, names) }
+      if blk = expr.inlined_block
+        blk.each { |s| collect_untyped_calls_from_stmt(fn, s, var_types, names) }
+      end
     end
 
     private def collect_all_called_method_names : Set(String)
@@ -364,11 +524,85 @@ module CrystalVerifier::Analysis
       barriers
     end
 
+    private def partition_boot_chain(
+      fn : CIR::Function,
+      fn_has_barrier : Set(String),
+      pre_boot_by_fn : Hash(String, Set(Int32)),
+      boot_reachable : Set(String),
+      concurrent_reachable : Set(String),
+      fn_contexts : Hash(String, Set(ContextInstance)),
+      fn_multi : Set(String),
+      default_ctx : ContextInstance,
+      visited : Set(String),
+    ) : Nil
+      return unless visited.add?(fn.id)
+      var_types = collect_var_types(fn)
+
+      bidx : Int32? = nil
+      fn.body.each_with_index do |stmt, idx|
+        if stmt_is_barrier?(stmt, fn_has_barrier, fn)
+          bidx = idx
+          break
+        end
+      end
+      return unless barrier_idx = bidx
+
+      pre_set = (pre_boot_by_fn[fn.id] ||= Set(Int32).new)
+      fn.body.each_with_index do |stmt, idx|
+        if idx < barrier_idx
+          pre_set << idx
+          collect_callees_from_stmt(fn, stmt, var_types, boot_reachable, skip_concurrent_callbacks: true)
+          walk_callbacks_only_stmt(fn, stmt, var_types, default_ctx, fn_contexts, fn_multi, concurrent_reachable)
+        elsif idx == barrier_idx
+          if !stmt_has_direct_barrier?(stmt)
+            stmt_callees = Set(String).new
+            collect_callees_from_stmt(fn, stmt, var_types, stmt_callees, skip_concurrent_callbacks: true)
+            barrier_callees = stmt_callees.select { |cid| fn_has_barrier.includes?(cid) && !visited.includes?(cid) }
+            if !barrier_callees.empty?
+              first_fn = @funcs_by_id[barrier_callees.first]?
+              same_overload_group = first_fn && first_fn.name != "initialize" && barrier_callees.all? do |cid|
+                f = @funcs_by_id[cid]?
+                f && f.owner == first_fn.owner && f.name == first_fn.name
+              end
+              if same_overload_group
+                # Record non-barrier sibling callees (and callbacks) before descending into the bootstrap overload group.
+                stmt_callees.each do |cid|
+                  boot_reachable << cid unless barrier_callees.includes?(cid)
+                end
+                walk_callbacks_only_stmt(fn, stmt, var_types, default_ctx, fn_contexts, fn_multi, concurrent_reachable)
+                barrier_callees.each do |cid|
+                  if next_fn = @funcs_by_id[cid]?
+                    partition_boot_chain(
+                      fn: next_fn,
+                      fn_has_barrier: fn_has_barrier,
+                      pre_boot_by_fn: pre_boot_by_fn,
+                      boot_reachable: boot_reachable,
+                      concurrent_reachable: concurrent_reachable,
+                      fn_contexts: fn_contexts,
+                      fn_multi: fn_multi,
+                      default_ctx: default_ctx,
+                      visited: visited,
+                    )
+                  end
+                end
+                next
+              end
+            end
+          end
+          collect_callees_from_stmt(fn, stmt, var_types, concurrent_reachable)
+          walk_context_stmt(fn, stmt, var_types, current_ctx: default_ctx, in_loop: false, default_ctx: default_ctx, fn_contexts: fn_contexts, fn_multi: fn_multi, spawned_callees: concurrent_reachable)
+        else
+          collect_callees_from_stmt(fn, stmt, var_types, concurrent_reachable)
+          walk_context_stmt(fn, stmt, var_types, current_ctx: default_ctx, in_loop: false, default_ctx: default_ctx, fn_contexts: fn_contexts, fn_multi: fn_multi, spawned_callees: concurrent_reachable)
+        end
+      end
+    end
+
     private def stmt_is_barrier?(stmt : CIR::Stmt, fn_has_barrier : Set(String), fn : CIR::Function) : Bool
       return true if stmt_has_direct_barrier?(stmt)
       vt = collect_var_types(fn)
       callees = Set(String).new
-      collect_callees_from_stmt(fn, stmt, vt, callees)
+      collect_callees_from_stmt(fn, stmt, vt, callees, skip_concurrent_callbacks: true)
       callees.any? { |cid| fn_has_barrier.includes?(cid) }
     end
 
@@ -386,16 +620,80 @@ module CrystalVerifier::Analysis
         name = expr.name || ""
         t = "#{expr.target.try(&.type_name)} #{expr.target.try(&.name)}"
         return true if name == "spawn"
-        return true if name == "listen" && t.includes?("HTTP::Server")
+        return true if name == "listen" && (t.includes?("HTTP::Server") || t.includes?("server") || t.includes?("Server"))
+        return true if name == "accept" && (t.includes?("TCPServer") || t.includes?("UNIXServer") || t.includes?("Socket"))
         return true if name == "resize" && (t.includes?("ExecutionContext") || t.includes?("Parallel"))
         if name == "new" && (t.includes?("Fiber::ExecutionContext::Parallel") || t.includes?("Fiber::ExecutionContext::Isolated") || t.includes?("Fiber::ExecutionContext::Concurrent"))
           return true
         end
       end
+      return false if concurrent_callback_expr?(expr)
       (expr.target && expr_has_direct_barrier?(expr.target.not_nil!)) ||
         expr.args.any? { |a| expr_has_direct_barrier?(a) } ||
         (expr.inlined_block && expr.inlined_block.not_nil!.any? { |s| stmt_has_direct_barrier?(s) }) ||
         false
+    end
+
+    private def concurrent_callback_expr?(expr : CIR::Expr) : Bool
+      return true if expr.kind == "proc_literal"
+      expr.kind == "call" && CONCURRENT_CALLBACK_METHODS.includes?(expr.name || "")
+    end
+
+    private def walk_callbacks_only_stmt(
+      fn : CIR::Function,
+      stmt : CIR::Stmt,
+      var_types : Hash(String, String),
+      default_ctx : ContextInstance,
+      fn_contexts : Hash(String, Set(ContextInstance)),
+      fn_multi : Set(String),
+      concurrent_reachable : Set(String),
+    ) : Nil
+      walk_callbacks_only_expr(fn, stmt.cond.not_nil!, var_types, default_ctx, fn_contexts, fn_multi, concurrent_reachable) if stmt.cond
+      walk_callbacks_only_expr(fn, stmt.expr.not_nil!, var_types, default_ctx, fn_contexts, fn_multi, concurrent_reachable) if stmt.expr
+      stmt.body.each { |s| walk_callbacks_only_stmt(fn, s, var_types, default_ctx, fn_contexts, fn_multi, concurrent_reachable) }
+      stmt.else_body.each { |s| walk_callbacks_only_stmt(fn, s, var_types, default_ctx, fn_contexts, fn_multi, concurrent_reachable) }
+      stmt.ensure_body.each { |s| walk_callbacks_only_stmt(fn, s, var_types, default_ctx, fn_contexts, fn_multi, concurrent_reachable) }
+    end
+
+    private def walk_callbacks_only_expr(
+      fn : CIR::Function,
+      expr : CIR::Expr,
+      var_types : Hash(String, String),
+      default_ctx : ContextInstance,
+      fn_contexts : Hash(String, Set(ContextInstance)),
+      fn_multi : Set(String),
+      concurrent_reachable : Set(String),
+    ) : Nil
+      if concurrent_callback_expr?(expr) && (blk = expr.inlined_block)
+        mark_callback_block_concurrent(fn, blk, var_types, default_ctx, fn_contexts, fn_multi, concurrent_reachable)
+        return
+      end
+      walk_callbacks_only_expr(fn, expr.target.not_nil!, var_types, default_ctx, fn_contexts, fn_multi, concurrent_reachable) if expr.target
+      expr.args.each { |a| walk_callbacks_only_expr(fn, a, var_types, default_ctx, fn_contexts, fn_multi, concurrent_reachable) }
+      if blk = expr.inlined_block
+        blk.each { |s| walk_callbacks_only_stmt(fn, s, var_types, default_ctx, fn_contexts, fn_multi, concurrent_reachable) }
+      end
+    end
+
+    private def mark_callback_block_concurrent(
+      fn : CIR::Function,
+      blk : Array(CIR::Stmt),
+      var_types : Hash(String, String),
+      default_ctx : ContextInstance,
+      fn_contexts : Hash(String, Set(ContextInstance)),
+      fn_multi : Set(String),
+      concurrent_reachable : Set(String),
+    ) : Nil
+      callees = Set(String).new
+      blk.each { |s| collect_callees_from_stmt(fn, s, var_types, callees) }
+      callees.each do |cid|
+        (fn_contexts[cid] ||= Set(ContextInstance).new) << default_ctx
+        fn_multi << cid
+        concurrent_reachable << cid
+      end
+      blk.each do |s|
+        walk_context_stmt(fn, s, var_types, default_ctx, true, default_ctx, fn_contexts, fn_multi, concurrent_reachable)
+      end
     end
 
     private def walk_context_stmt(
@@ -447,6 +745,17 @@ module CrystalVerifier::Analysis
       fn_multi : Set(String),
       spawned_callees : Set(String),
     ) : Nil
+      if concurrent_callback_expr?(expr) && (blk = expr.inlined_block)
+        if target = expr.target
+          walk_context_expr(fn, target, var_types, current_ctx, in_loop, default_ctx, fn_contexts, fn_multi, spawned_callees)
+        end
+        expr.args.each do |arg|
+          walk_context_expr(fn, arg, var_types, current_ctx, in_loop, default_ctx, fn_contexts, fn_multi, spawned_callees)
+        end
+        mark_callback_block_concurrent(fn, blk, var_types, default_ctx, fn_contexts, fn_multi, spawned_callees)
+        return
+      end
+
       if expr.kind == "call" && (expr.name == "spawn" || (expr.inlined_block.try { |b| b.size == 1 && b.first.kind == "spawn" } || false))
         if target = expr.target
           walk_context_expr(fn, target, var_types, current_ctx, in_loop, default_ctx, fn_contexts, fn_multi, spawned_callees)
@@ -556,22 +865,43 @@ module CrystalVerifier::Analysis
       end
     end
 
-    private def collect_callees_from_stmt(fn : CIR::Function, stmt : CIR::Stmt, var_types : Hash(String, String), out_set : Set(String)) : Nil
-      collect_callees_from_expr(fn, stmt.cond.not_nil!, var_types, out_set) if stmt.cond
-      collect_callees_from_expr(fn, stmt.expr.not_nil!, var_types, out_set) if stmt.expr
-      stmt.body.each { |s| collect_callees_from_stmt(fn, s, var_types, out_set) }
-      stmt.else_body.each { |s| collect_callees_from_stmt(fn, s, var_types, out_set) }
-      stmt.ensure_body.each { |s| collect_callees_from_stmt(fn, s, var_types, out_set) }
+    private def collect_callees_from_stmt(fn : CIR::Function, stmt : CIR::Stmt, var_types : Hash(String, String), out_set : Set(String), skip_concurrent_callbacks : Bool = false) : Nil
+      collect_callees_from_expr(fn, stmt.cond.not_nil!, var_types, out_set, skip_concurrent_callbacks) if stmt.cond
+      collect_callees_from_expr(fn, stmt.expr.not_nil!, var_types, out_set, skip_concurrent_callbacks) if stmt.expr
+      stmt.body.each { |s| collect_callees_from_stmt(fn, s, var_types, out_set, skip_concurrent_callbacks) }
+      stmt.else_body.each { |s| collect_callees_from_stmt(fn, s, var_types, out_set, skip_concurrent_callbacks) }
+      stmt.ensure_body.each { |s| collect_callees_from_stmt(fn, s, var_types, out_set, skip_concurrent_callbacks) }
     end
 
-    private def collect_callees_from_expr(fn : CIR::Function, expr : CIR::Expr, var_types : Hash(String, String), out_set : Set(String)) : Nil
+    private def collect_callees_from_expr(fn : CIR::Function, expr : CIR::Expr, var_types : Hash(String, String), out_set : Set(String), skip_concurrent_callbacks : Bool = false) : Nil
       if expr.kind == "call" && (mname = expr.name) && mname != "spawn"
         resolve_expr_targets(fn, expr, mname, var_types).each { |f| out_set << f.id }
       end
-      collect_callees_from_expr(fn, expr.target.not_nil!, var_types, out_set) if expr.target
-      expr.args.each { |a| collect_callees_from_expr(fn, a, var_types, out_set) }
+      collect_callees_from_expr(fn, expr.target.not_nil!, var_types, out_set, skip_concurrent_callbacks) if expr.target
+      expr.args.each { |a| collect_callees_from_expr(fn, a, var_types, out_set, skip_concurrent_callbacks) }
       if blk = expr.inlined_block
-        blk.each { |s| collect_callees_from_stmt(fn, s, var_types, out_set) }
+        return if skip_concurrent_callbacks && concurrent_callback_expr?(expr)
+        blk.each { |s| collect_callees_from_stmt(fn, s, var_types, out_set, skip_concurrent_callbacks) }
+      end
+    end
+
+    private def resolve_hierarchy_targets(owner : String, mname : String, res : Array(CIR::Function)) : Nil
+      if list = @funcs_by_owner_and_name[{owner, mname}]?
+        res.concat(list)
+      end
+      if parents = @parents_map[owner]?
+        parents.each do |p|
+          if list = @funcs_by_owner_and_name[{p, mname}]?
+            res.concat(list)
+          end
+        end
+      end
+      if descs = @descendants[owner]?
+        descs.each do |d|
+          if list = @funcs_by_owner_and_name[{d, mname}]?
+            res.concat(list)
+          end
+        end
       end
     end
 
@@ -580,25 +910,22 @@ module CrystalVerifier::Analysis
       if target = expr.target
         tname = resolve_expr_type(target, var_types)
         if !tname.empty? && tname != "Unknown"
-          base = EscapeAnalyzer.base_type_name(tname).sub(/\.class\z/, "")
-          if list = @funcs_by_owner_and_name[{base, mname}]?
-            res.concat(list)
+          EscapeAnalyzer.unwrap_union_members(tname).each do |member|
+            next if member.empty? || member == "Unknown" || member == "Nil"
+            base = EscapeAnalyzer.base_type_name(member).sub(/\.class\z/, "")
+            resolve_hierarchy_targets(base, mname, res)
           end
         end
         if raw = target.name
           raw_clean = raw.sub(/\.class\z/, "")
           if raw_clean == "self" && !fn.owner.empty?
-            if list = @funcs_by_owner_and_name[{fn.owner, mname}]?
-              res.concat(list)
-            end
-          elsif list = @funcs_by_owner_and_name[{raw_clean, mname}]?
-            res.concat(list)
+            resolve_hierarchy_targets(fn.owner, mname, res)
+          else
+            resolve_hierarchy_targets(raw_clean, mname, res)
           end
         end
       else
-        if !fn.owner.empty? && (list = @funcs_by_owner_and_name[{fn.owner, mname}]?)
-          res.concat(list)
-        end
+        resolve_hierarchy_targets(fn.owner, mname, res) unless fn.owner.empty?
         if list = @funcs_by_owner_and_name[{"", mname}]?
           res.concat(list)
         end
@@ -614,9 +941,15 @@ module CrystalVerifier::Analysis
       if idx = base.rindex('#')
         owner = base[0...idx].sub(/\.class\z/, "")
         mname = base[(idx + 1)..]
-        if list = @funcs_by_owner_and_name[{EscapeAnalyzer.base_type_name(owner), mname}]?
-          return list
-        end
+        res = [] of CIR::Function
+        resolve_hierarchy_targets(EscapeAnalyzer.base_type_name(owner), mname, res)
+        return res.uniq(&.id) unless res.empty?
+      elsif idx = base.rindex('.')
+        owner = base[0...idx].sub(/\.class\z/, "")
+        mname = base[(idx + 1)..]
+        res = [] of CIR::Function
+        resolve_hierarchy_targets(EscapeAnalyzer.base_type_name(owner), mname, res)
+        return res.uniq(&.id) unless res.empty?
       elsif list = @funcs_by_owner_and_name[{"", base}]?
         return list
       end

@@ -146,6 +146,8 @@ module CrystalVerifier::Analysis
         (@funcs_by_owner[fn.owner] ||= [] of CIR::Function) << fn
       end
 
+      @exclusive_wrapped_types = Set(String).new
+      @owner_locked_types = Set(String).new
       @result = EscapeResult.new
     end
 
@@ -153,6 +155,8 @@ module CrystalVerifier::Analysis
       seed_defaults
       seed_shared_root_types
       seed_from_functions
+      collect_exclusive_wrapped_types
+      collect_owner_locked_types
       propagate_fixed_point
       check_linear_moves
       @result
@@ -353,6 +357,17 @@ module CrystalVerifier::Analysis
       end
     end
 
+    CALLBACK_METHODS = Set{
+      "ws", "get", "post", "put", "delete", "patch", "options", "head",
+      "add_route", "before_all", "after_all", "before_get", "before_post",
+      "on_message", "on_close", "on_ping", "on_pong", "on_binary", "trap",
+    }
+
+    FRESH_FACTORY_METHODS = Set{
+      "new", "allocate", "from_json", "from_yaml", "from_rs", "from_xml",
+      "query_one?", "query_one", "query_all", "checkout",
+    }
+
     private def scan_expr_for_roots(
       fn : CIR::Function,
       expr : CIR::Expr,
@@ -363,6 +378,8 @@ module CrystalVerifier::Analysis
       if expr_class_var_or_global?(expr)
         mark_call_shared(fn.id, "references #{expr.name}")
         mark_referenced_types_shared(expr.type_name, "referenced via #{expr.name} in #{fn.id}")
+      elsif expr.kind == "const" && in_spawn
+        mark_referenced_types_shared(expr.type_name, "const #{expr.name} referenced in concurrent code #{fn.id}")
       elsif in_spawn && expr.kind == "ivar"
         if name = expr.name
           mark_ivar_shared(fn.owner, name, "captured in spawn in #{fn.id}")
@@ -375,6 +392,20 @@ module CrystalVerifier::Analysis
             mark_referenced_types_shared(var_types[name]? || expr.type_name, "local #{name} captured in spawn in #{fn.id}")
           end
         end
+      end
+
+      if expr.kind == "proc_literal" || (expr.kind == "call" && CALLBACK_METHODS.includes?(expr.name || "") && !expr.inlined_block.nil?)
+        mark_call_shared(fn.id, "registers concurrent callback #{expr.name || "proc"}")
+        expr.args.each do |arg|
+          scan_expr_for_roots(fn, arg, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals)
+        end
+        if block = expr.inlined_block
+          scan_stmts_for_roots(fn, block, var_types, in_spawn: true, spawn_locals: Set(String).new)
+        end
+        if target = expr.target
+          scan_expr_for_roots(fn, target, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals)
+        end
+        return
       end
 
       if spawn_expr?(expr) || execution_context_expr?(expr)
@@ -446,7 +477,538 @@ module CrystalVerifier::Analysis
       end
     end
 
+    NON_SHARING_CALL_METHODS = Set{
+      "new", "allocate", "from_json", "from_yaml", "from_rs", "from_xml",
+      "dup", "clone", "to_json", "to_yaml", "to_s", "inspect", "pretty_inspect",
+      "hash", "==", "!=", "<=>", "type_array", "class", "object_id",
+    }
+
+    EXCLUSIVE_WRAPPER_BASES = Set{"Sync::Exclusive", "DB::Pool", "Pool"}
+
+    private def collect_exclusive_wrapped_types : Nil
+      @mod.types.each do |td|
+        td.fields.each { |f| scan_exclusive_wrapped_type(f.type_name) }
+        td.class_fields.try &.each { |f| scan_exclusive_wrapped_type(f.type_name) }
+      end
+      @mod.functions.each do |fn|
+        fn.params.each { |p| scan_exclusive_wrapped_type(p.type_name) }
+        scan_exclusive_wrapped_type(fn.return_type)
+        collect_var_types(fn).each_value { |vt| scan_exclusive_wrapped_type(vt) }
+      end
+    end
+
+    private def scan_exclusive_wrapped_type(type_name : String) : Nil
+      EscapeAnalyzer.unwrap_union_members(type_name).each do |member|
+        next if member.empty? || member == "Unknown" || member == "Nil"
+        base = EscapeAnalyzer.base_type_name(member)
+        next unless member.includes?('(') && member.ends_with?(')')
+        inner = member[(base.size + 1)...-1]
+        is_exclusive = EXCLUSIVE_WRAPPER_BASES.includes?(base) || base.ends_with?("::Pool")
+        EscapeAnalyzer.split_top_level(inner, ',').each do |arg|
+          arg_type = base == "NamedTuple" ? arg.split(':', 2).last.strip : arg.strip
+          next if arg_type.to_i?
+          if is_exclusive
+            EscapeAnalyzer.unwrap_union_members(arg_type).each do |payload|
+              next if payload.empty? || payload == "Unknown" || payload == "Nil"
+              pbase = EscapeAnalyzer.base_type_name(payload)
+              next if PRIMITIVE_VALUE_TYPES.includes?(payload) || PRIMITIVE_VALUE_TYPES.includes?(pbase)
+              next if GENERIC_CONTAINER_BASES.includes?(pbase)
+              @exclusive_wrapped_types << payload
+              @exclusive_wrapped_types << pbase
+            end
+          else
+            scan_exclusive_wrapped_type(arg_type)
+          end
+        end
+      end
+    end
+
+    # Identify sub-object types that are held solely in private/unexposed ivars
+    # guarded consistently by an owner lock on EVERY non-initialize access.
+    private def collect_owner_locked_types : Nil
+      candidate_owners = {} of String => Set(Tuple(String, String))
+      disqualified = Set(String).new
+
+      @mod.types.each do |td|
+        td.class_fields.try &.each do |cf|
+          extract_referenced_types(cf.type_name).each { |rt| disqualified << EscapeAnalyzer.base_type_name(rt) }
+        end
+        td.fields.each do |f|
+          norm = EscapeAnalyzer.normalize_ivar(f.name)
+          refs = extract_referenced_types(f.type_name).map { |rt| EscapeAnalyzer.base_type_name(rt) }.select { |b| @types_by_name.has_key?(b) && b != td.name }
+          next if refs.empty?
+          if field_owner_locked?(td.name, norm)
+            refs.each do |sub|
+              (candidate_owners[sub] ||= Set(Tuple(String, String)).new) << {td.name, norm}
+            end
+          else
+            refs.each { |sub| disqualified << sub }
+          end
+        end
+      end
+
+      # Also disqualify any type already seeded as Shared (e.g., global root, Channel, spawn capture).
+      @result.type_states.each do |tname, st|
+        disqualified << EscapeAnalyzer.base_type_name(tname) if st == EscapeState::Shared
+      end
+      @mod.functions.each do |fn|
+        vt = collect_var_types(fn)
+        scan_disqualified_escapes(fn.body, vt, disqualified)
+      end
+
+      candidate_owners.each do |sub, holders|
+        next if disqualified.includes?(sub) || holders.empty?
+        @owner_locked_types << sub
+      end
+    end
+
+    private def field_owner_locked?(owner : String, norm_ivar : String) : Bool
+      funcs = @funcs_by_owner[owner]?
+      return false unless funcs && !funcs.empty?
+
+      # Must not expose @sub directly via a non-private getter.
+      funcs.each do |fn|
+        next if fn.name == "initialize" || fn.visibility == "private"
+        if fn.body.size == 1
+          s = fn.body.first
+          if (s.kind == "expr" || s.kind == "return") && (e = s.expr) && e.kind == "ivar" && e.name.try { |n| EscapeAnalyzer.normalize_ivar(n) == norm_ivar }
+            return false
+          end
+        end
+      end
+
+      init_only = collect_owner_init_only_helpers(funcs)
+      yield_locks = collect_owner_yield_locks(funcs)
+      inherited_locks = collect_owner_inherited_locks(funcs, yield_locks, init_only)
+
+      # Gather locks held around every non-initialize, non-init-only access to @sub inside owner methods.
+      seen_access = false
+      common_locks : Set(String)? = nil
+      funcs.each do |fn|
+        next if fn.name == "initialize" || init_only.includes?(fn.id)
+        acc_locks = [] of Set(String)
+        init_active = inherited_locks[fn.id]? || Set(String).new
+        collect_ivar_access_locks(fn.body, norm_ivar, init_active, yield_locks, acc_locks)
+        next if acc_locks.empty?
+        seen_access = true
+        acc_locks.each do |ls|
+          return false if ls.empty?
+          if cl = common_locks
+            common_locks = cl & ls
+            return false if common_locks.not_nil!.empty?
+          else
+            common_locks = ls.dup
+          end
+        end
+      end
+      seen_access && !(common_locks.nil? || common_locks.not_nil!.empty?)
+    end
+
+    private def collect_owner_inherited_locks(
+      funcs : Array(CIR::Function),
+      yield_locks : Hash(String, Set(String)),
+      init_only : Set(String),
+    ) : Hash(String, Set(String))
+      priv_names = Set(String).new
+      funcs.each do |fn|
+        next if fn.name == "initialize" || init_only.includes?(fn.id)
+        priv_names << fn.name if fn.visibility == "private" || fn.visibility == "protected"
+      end
+      return {} of String => Set(String) if priv_names.empty?
+
+      inherited = {} of String => Set(String)
+      # Fixed-point over call sites within the owner: a private/protected helper inherits lock L
+      # iff it has >= 1 call site in non-init owner methods and every call site holds L.
+      changed = true
+      iterations = 0
+      while changed && iterations < 8
+        changed = false
+        iterations += 1
+        call_locks_by_name = {} of String => Array(Set(String))
+
+        funcs.each do |fn|
+          next if fn.name == "initialize" || init_only.includes?(fn.id)
+          start_locks = inherited[fn.id]? || Set(String).new
+          collect_owner_self_call_locks(fn.body, priv_names, start_locks, yield_locks, call_locks_by_name)
+        end
+
+        funcs.each do |fn|
+          next unless priv_names.includes?(fn.name)
+          sites = call_locks_by_name[fn.name]?
+          next unless sites && !sites.empty?
+          common = sites.first.dup
+          sites[1..].each { |ls| common = common & ls }
+          prev = inherited[fn.id]?
+          if prev.nil? || prev != common
+            inherited[fn.id] = common
+            changed = true
+          end
+        end
+      end
+      inherited
+    end
+
+    private def collect_owner_self_call_locks(
+      stmts : Array(CIR::Stmt),
+      target_names : Set(String),
+      active : Set(String),
+      yield_locks : Hash(String, Set(String)),
+      out_map : Hash(String, Array(Set(String))),
+    ) : Nil
+      stmts.each do |s|
+        if s.kind == "sync"
+          raw = s.lock_name || "@lock"
+          norm = EscapeAnalyzer.normalize_ivar(raw.sub(/\Aself\./, ""))
+          next_active = active.dup
+          next_active << norm
+          collect_owner_self_call_locks(s.body, target_names, next_active, yield_locks, out_map)
+          next
+        end
+        if s.kind == "spawn"
+          collect_owner_self_call_locks(s.body, target_names, Set(String).new, yield_locks, out_map)
+          next
+        end
+        collect_expr_self_call_locks(s.cond.not_nil!, target_names, active, yield_locks, out_map) if s.cond
+        collect_expr_self_call_locks(s.expr.not_nil!, target_names, active, yield_locks, out_map) if s.expr
+        collect_owner_self_call_locks(s.body, target_names, active, yield_locks, out_map)
+        collect_owner_self_call_locks(s.else_body, target_names, active, yield_locks, out_map)
+        collect_owner_self_call_locks(s.ensure_body, target_names, active, yield_locks, out_map)
+      end
+    end
+
+    private def collect_expr_self_call_locks(
+      expr : CIR::Expr,
+      target_names : Set(String),
+      active : Set(String),
+      yield_locks : Hash(String, Set(String)),
+      out_map : Hash(String, Array(Set(String))),
+    ) : Nil
+      if expr.kind == "call" && (mname = expr.name) && (expr.target.nil? || expr.target.not_nil!.name == "self")
+        if target_names.includes?(mname)
+          (out_map[mname] ||= [] of Set(String)) << active.dup
+        end
+      end
+      collect_expr_self_call_locks(expr.target.not_nil!, target_names, active, yield_locks, out_map) if expr.target
+      expr.args.each { |a| collect_expr_self_call_locks(a, target_names, active, yield_locks, out_map) }
+      if blk = expr.inlined_block
+        blk_active = active
+        if expr.kind == "call" && (mname = expr.name) && (expr.target.nil? || expr.target.not_nil!.name == "self")
+          if yl = yield_locks[mname]?
+            blk_active = active.dup
+            yl.each { |l| blk_active << l }
+          end
+        end
+        collect_owner_self_call_locks(blk, target_names, blk_active, yield_locks, out_map)
+      end
+    end
+
+    private def collect_owner_init_only_helpers(funcs : Array(CIR::Function)) : Set(String)
+      inits = funcs.select { |f| f.name == "initialize" }
+      return Set(String).new if inits.empty?
+      non_init = funcs.reject { |f| f.name == "initialize" }
+      called_from_init = Set(String).new
+      called_from_other = Set(String).new
+      inits.each { |f| collect_self_call_names(f.body, called_from_init) }
+      non_init.each { |f| collect_self_call_names(f.body, called_from_other) }
+      result = Set(String).new
+      non_init.each do |f|
+        next unless f.visibility == "private" || f.visibility == "protected"
+        result << f.id if called_from_init.includes?(f.name) && !called_from_other.includes?(f.name)
+      end
+      result
+    end
+
+    private def collect_self_call_names(stmts : Array(CIR::Stmt), out_names : Set(String)) : Nil
+      stmts.each do |s|
+        collect_expr_self_call_names(s.cond.not_nil!, out_names) if s.cond
+        collect_expr_self_call_names(s.expr.not_nil!, out_names) if s.expr
+        collect_self_call_names(s.body, out_names)
+        collect_self_call_names(s.else_body, out_names)
+        collect_self_call_names(s.ensure_body, out_names)
+      end
+    end
+
+    private def collect_expr_self_call_names(expr : CIR::Expr, out_names : Set(String)) : Nil
+      if expr.kind == "call" && (mname = expr.name) && !mname.empty?
+        if expr.target.nil? || expr.target.not_nil!.name == "self"
+          out_names << mname
+        end
+      end
+      collect_expr_self_call_names(expr.target.not_nil!, out_names) if expr.target
+      expr.args.each { |a| collect_expr_self_call_names(a, out_names) }
+      collect_self_call_names(expr.inlined_block.not_nil!, out_names) if expr.inlined_block
+    end
+
+    private def collect_owner_yield_locks(funcs : Array(CIR::Function)) : Hash(String, Set(String))
+      map = {} of String => Set(String)
+      funcs.each do |fn|
+        next if fn.name == "initialize"
+        yield_lock_sets = [] of Set(String)
+        scan_yield_locks(fn.body, Set(String).new, yield_lock_sets)
+        next if yield_lock_sets.empty?
+        common = yield_lock_sets.first.dup
+        yield_lock_sets[1..].each { |s| common = common & s }
+        map[fn.name] = common unless common.empty?
+      end
+      map
+    end
+
+    private def scan_yield_locks(stmts : Array(CIR::Stmt), active : Set(String), out_sets : Array(Set(String))) : Nil
+      stmts.each do |s|
+        if s.kind == "sync"
+          raw = s.lock_name || "@lock"
+          norm = EscapeAnalyzer.normalize_ivar(raw.sub(/\Aself\./, ""))
+          next_active = active.dup
+          next_active << norm
+          scan_yield_locks(s.body, next_active, out_sets)
+          next
+        end
+        if s.kind == "yield"
+          out_sets << active.dup
+        end
+        scan_expr_yield_locks(s.cond.not_nil!, active, out_sets) if s.cond
+        scan_expr_yield_locks(s.expr.not_nil!, active, out_sets) if s.expr
+        scan_yield_locks(s.body, active, out_sets)
+        scan_yield_locks(s.else_body, active, out_sets)
+        scan_yield_locks(s.ensure_body, active, out_sets)
+      end
+    end
+
+    private def scan_expr_yield_locks(expr : CIR::Expr, active : Set(String), out_sets : Array(Set(String))) : Nil
+      if expr.kind == "yield"
+        out_sets << active.dup
+      end
+      scan_expr_yield_locks(expr.target.not_nil!, active, out_sets) if expr.target
+      expr.args.each { |a| scan_expr_yield_locks(a, active, out_sets) }
+      scan_yield_locks(expr.inlined_block.not_nil!, active, out_sets) if expr.inlined_block
+    end
+
+    private def collect_ivar_access_locks(stmts : Array(CIR::Stmt), norm_ivar : String, active : Set(String), yield_locks : Hash(String, Set(String)), out_locks : Array(Set(String))) : Nil
+      stmts.each do |s|
+        if s.kind == "sync"
+          raw = s.lock_name || "@lock"
+          norm = EscapeAnalyzer.normalize_ivar(raw.sub(/\Aself\./, ""))
+          next_active = active.dup
+          next_active << norm
+          collect_ivar_access_locks(s.body, norm_ivar, next_active, yield_locks, out_locks)
+          next
+        end
+        if s.kind == "spawn"
+          collect_ivar_access_locks(s.body, norm_ivar, Set(String).new, yield_locks, out_locks)
+          next
+        end
+        if (t = s.target) && t.starts_with?('@') && EscapeAnalyzer.normalize_ivar(t) == norm_ivar
+          out_locks << active.dup
+        end
+        collect_expr_ivar_locks(s.cond.not_nil!, norm_ivar, active, yield_locks, out_locks) if s.cond
+        collect_expr_ivar_locks(s.expr.not_nil!, norm_ivar, active, yield_locks, out_locks) if s.expr
+        collect_ivar_access_locks(s.body, norm_ivar, active, yield_locks, out_locks)
+        collect_ivar_access_locks(s.else_body, norm_ivar, active, yield_locks, out_locks)
+        collect_ivar_access_locks(s.ensure_body, norm_ivar, active, yield_locks, out_locks)
+      end
+    end
+
+    private def collect_expr_ivar_locks(expr : CIR::Expr, norm_ivar : String, active : Set(String), yield_locks : Hash(String, Set(String)), out_locks : Array(Set(String))) : Nil
+      if expr.kind == "ivar" && expr.name.try { |n| EscapeAnalyzer.normalize_ivar(n) == norm_ivar }
+        out_locks << active.dup
+      end
+      collect_expr_ivar_locks(expr.target.not_nil!, norm_ivar, active, yield_locks, out_locks) if expr.target
+      expr.args.each { |a| collect_expr_ivar_locks(a, norm_ivar, active, yield_locks, out_locks) }
+      if blk = expr.inlined_block
+        blk_active = active
+        if expr.kind == "call" && (mname = expr.name) && (expr.target.nil? || expr.target.not_nil!.name == "self")
+          if yl = yield_locks[mname]?
+            blk_active = active.dup
+            yl.each { |l| blk_active << l }
+          end
+        end
+        collect_ivar_access_locks(blk, norm_ivar, blk_active, yield_locks, out_locks)
+      end
+    end
+
+    private def scan_disqualified_escapes(stmts : Array(CIR::Stmt), vt : Hash(String, String), disq : Set(String)) : Nil
+      stmts.each do |s|
+        if s.kind == "channel_send" && (e = s.expr)
+          extract_referenced_types(resolve_expr_or_var_type(e, vt)).each { |rt| disq << EscapeAnalyzer.base_type_name(rt) }
+        end
+        if s.kind == "spawn"
+          scan_spawn_disq(s.body, vt, disq)
+          next
+        end
+        if (t = s.target) && class_var_or_global?(t) && (e = s.expr)
+          extract_referenced_types(resolve_expr_or_var_type(e, vt)).each { |rt| disq << EscapeAnalyzer.base_type_name(rt) }
+        end
+        scan_expr_disq(s.cond.not_nil!, vt, disq) if s.cond
+        scan_expr_disq(s.expr.not_nil!, vt, disq) if s.expr
+        scan_disqualified_escapes(s.body, vt, disq)
+        scan_disqualified_escapes(s.else_body, vt, disq)
+        scan_disqualified_escapes(s.ensure_body, vt, disq)
+      end
+    end
+
+    private def scan_expr_disq(expr : CIR::Expr, vt : Hash(String, String), disq : Set(String)) : Nil
+      if channel_send_expr?(expr)
+        expr.args.each { |a| extract_referenced_types(resolve_expr_or_var_type(a, vt)).each { |rt| disq << EscapeAnalyzer.base_type_name(rt) } }
+      end
+      scan_expr_disq(expr.target.not_nil!, vt, disq) if expr.target
+      expr.args.each { |a| scan_expr_disq(a, vt, disq) }
+      if blk = expr.inlined_block
+        if expr.kind == "proc_literal" || spawn_expr?(expr) || CALLBACK_METHODS.includes?(expr.name || "")
+          scan_spawn_disq(blk, vt, disq)
+        else
+          scan_disqualified_escapes(blk, vt, disq)
+        end
+      end
+    end
+
+    private def scan_spawn_disq(stmts : Array(CIR::Stmt), vt : Hash(String, String), disq : Set(String)) : Nil
+      stmts.each do |s|
+        if c = s.cond
+          scan_spawn_expr_disq(c, vt, disq)
+        end
+        if e = s.expr
+          scan_spawn_expr_disq(e, vt, disq)
+        end
+        scan_spawn_disq(s.body, vt, disq)
+        scan_spawn_disq(s.else_body, vt, disq)
+        scan_spawn_disq(s.ensure_body, vt, disq)
+      end
+    end
+
+    private def scan_spawn_expr_disq(expr : CIR::Expr, vt : Hash(String, String), disq : Set(String)) : Nil
+      if expr.kind == "var"
+        extract_referenced_types(resolve_expr_or_var_type(expr, vt)).each { |rt| disq << EscapeAnalyzer.base_type_name(rt) }
+      end
+      scan_spawn_expr_disq(expr.target.not_nil!, vt, disq) if expr.target
+      expr.args.each { |a| scan_spawn_expr_disq(a, vt, disq) }
+      scan_spawn_disq(expr.inlined_block.not_nil!, vt, disq) if expr.inlined_block
+    end
+
+    private def resolve_expr_or_var_type(expr : CIR::Expr, vt : Hash(String, String)) : String
+      return expr.type_name if !expr.type_name.empty? && expr.type_name != "Unknown"
+      if n = expr.name
+        return vt[n]? || ""
+      end
+      ""
+    end
+
+    # Collect local variables in `fn` initialized strictly from fresh factory calls
+    # that never escape into ivars, cvars, globals, Channel#send, or closures.
+    private def collect_fresh_local_vars(fn : CIR::Function, vt : Hash(String, String)) : Set(String)
+      fresh = Set(String).new
+      escaped = Set(String).new
+      scan_fresh_locals(fn.body, vt, fresh, escaped, in_closure: false)
+      fresh - escaped
+    end
+
+    private def scan_fresh_locals(stmts : Array(CIR::Stmt), vt : Hash(String, String), fresh : Set(String), escaped : Set(String), in_closure : Bool) : Nil
+      stmts.each do |s|
+        if s.kind == "assign" && (t = s.target) && !t.starts_with?('@') && !t.starts_with?('$') && !t.includes?('[') && (e = s.expr)
+          if !in_closure && fresh_factory_expr?(e)
+            fresh << t
+          elsif e.kind == "var" && (src = e.name)
+            escaped << src
+          end
+        elsif (t = s.target) && (t.starts_with?('@') || t.starts_with?('$')) && (e = s.expr)
+          mark_vars_escaped_in_expr(e, escaped)
+        elsif s.kind == "channel_send" && (e = s.expr)
+          mark_vars_escaped_in_expr(e, escaped)
+        elsif s.kind == "spawn"
+          mark_vars_escaped_in_stmts(s.body, escaped)
+          next
+        end
+        scan_fresh_expr(s.cond.not_nil!, vt, fresh, escaped, in_closure) if s.cond
+        scan_fresh_expr(s.expr.not_nil!, vt, fresh, escaped, in_closure) if s.expr
+        scan_fresh_locals(s.body, vt, fresh, escaped, in_closure)
+        scan_fresh_locals(s.else_body, vt, fresh, escaped, in_closure)
+        scan_fresh_locals(s.ensure_body, vt, fresh, escaped, in_closure)
+      end
+    end
+
+    private def scan_fresh_expr(expr : CIR::Expr, vt : Hash(String, String), fresh : Set(String), escaped : Set(String), in_closure : Bool) : Nil
+      if channel_send_expr?(expr)
+        expr.args.each { |a| mark_vars_escaped_in_expr(a, escaped) }
+      end
+      if in_closure && expr.kind == "var" && (n = expr.name)
+        escaped << n
+      end
+      scan_fresh_expr(expr.target.not_nil!, vt, fresh, escaped, in_closure) if expr.target
+      expr.args.each { |a| scan_fresh_expr(a, vt, fresh, escaped, in_closure) }
+      if blk = expr.inlined_block
+        is_cb = expr.kind == "proc_literal" || spawn_expr?(expr) || CALLBACK_METHODS.includes?(expr.name || "")
+        if is_cb
+          mark_vars_escaped_in_stmts(blk, escaped)
+        else
+          scan_fresh_locals(blk, vt, fresh, escaped, in_closure)
+        end
+      end
+    end
+
+    private def fresh_factory_expr?(expr : CIR::Expr) : Bool
+      return false unless expr.kind == "call"
+      FRESH_FACTORY_METHODS.includes?(expr.name || "")
+    end
+
+    private def mark_vars_escaped_in_stmts(stmts : Array(CIR::Stmt), escaped : Set(String)) : Nil
+      stmts.each do |s|
+        mark_vars_escaped_in_expr(s.cond.not_nil!, escaped) if s.cond
+        mark_vars_escaped_in_expr(s.expr.not_nil!, escaped) if s.expr
+        mark_vars_escaped_in_stmts(s.body, escaped)
+        mark_vars_escaped_in_stmts(s.else_body, escaped)
+        mark_vars_escaped_in_stmts(s.ensure_body, escaped)
+      end
+    end
+
+    private def mark_vars_escaped_in_expr(expr : CIR::Expr, escaped : Set(String)) : Nil
+      escaped << expr.name.not_nil! if expr.kind == "var" && expr.name
+      mark_vars_escaped_in_expr(expr.target.not_nil!, escaped) if expr.target
+      expr.args.each { |a| mark_vars_escaped_in_expr(a, escaped) }
+      mark_vars_escaped_in_stmts(expr.inlined_block.not_nil!, escaped) if expr.inlined_block
+    end
+
+    private def called_on_non_fresh_receiver?(fn : CIR::Function, target_owner : String, method_name : String, vt : Hash(String, String), fresh : Set(String)) : Bool
+      return true if fn.body.empty?
+      return true if fresh.empty?
+      found_any = false
+      found_non_fresh = false
+      check_receiver_calls(fn.body, target_owner, method_name, vt, fresh) do |is_non_fresh|
+        found_any = true
+        found_non_fresh = true if is_non_fresh
+      end
+      return true unless found_any
+      found_non_fresh
+    end
+
+    private def check_receiver_calls(stmts : Array(CIR::Stmt), target_owner : String, method_name : String, vt : Hash(String, String), fresh : Set(String), &blk : Bool -> Nil) : Nil
+      stmts.each do |s|
+        check_receiver_expr(s.cond.not_nil!, target_owner, method_name, vt, fresh, &blk) if s.cond
+        check_receiver_expr(s.expr.not_nil!, target_owner, method_name, vt, fresh, &blk) if s.expr
+        check_receiver_calls(s.body, target_owner, method_name, vt, fresh, &blk)
+        check_receiver_calls(s.else_body, target_owner, method_name, vt, fresh, &blk)
+        check_receiver_calls(s.ensure_body, target_owner, method_name, vt, fresh, &blk)
+      end
+    end
+
+    private def check_receiver_expr(expr : CIR::Expr, target_owner : String, method_name : String, vt : Hash(String, String), fresh : Set(String), &blk : Bool -> Nil) : Nil
+      if expr.kind == "call" && expr.name == method_name
+        if tgt = expr.target
+          rt = resolve_expr_or_var_type(tgt, vt)
+          base = EscapeAnalyzer.base_type_name(rt).sub(/\.class\z/, "")
+          if base == target_owner || tgt.name == target_owner
+            is_fresh = tgt.kind == "var" && (n = tgt.name) && fresh.includes?(n)
+            blk.call(!is_fresh)
+          end
+        else
+          blk.call(true)
+        end
+      end
+      check_receiver_expr(expr.target.not_nil!, target_owner, method_name, vt, fresh, &blk) if expr.target
+      expr.args.each { |a| check_receiver_expr(a, target_owner, method_name, vt, fresh, &blk) }
+      check_receiver_calls(expr.inlined_block.not_nil!, target_owner, method_name, vt, fresh, &blk) if expr.inlined_block
+    end
+
     private def propagate_fixed_point : Nil
+      fresh_cache = {} of String => Tuple(Hash(String, String), Set(String))
       changed = true
       while changed
         changed = false
@@ -459,7 +1021,7 @@ module CrystalVerifier::Analysis
               if mark_ivar_shared(td.name, f.name, "field of shared type #{td.name}")
                 changed = true
               end
-              if mark_referenced_types_shared(f.type_name, "reachable from field #{td.name}##{f.name}")
+              if mark_referenced_types_shared(f.type_name, "reachable from field #{td.name}##{f.name}", skip_owner_locked: true)
                 changed = true
               end
             end
@@ -476,7 +1038,7 @@ module CrystalVerifier::Analysis
           next unless @result.ivar_states[ikey] == EscapeState::Shared
           owner, ivar_name = split_ivar_key(ikey)
           if f = find_field(owner, ivar_name)
-            if mark_referenced_types_shared(f.type_name, "reachable from shared ivar #{ikey}")
+            if mark_referenced_types_shared(f.type_name, "reachable from shared ivar #{ikey}", skip_owner_locked: true)
               changed = true
             end
           end
@@ -488,23 +1050,52 @@ module CrystalVerifier::Analysis
           fn = @funcs_by_id[fn_id]?
           next unless fn
 
+          vt, fresh_locals = fresh_cache[fn.id] ||= begin
+            fn_vt = collect_var_types(fn)
+            {fn_vt, fn.body.empty? ? Set(String).new : collect_fresh_local_vars(fn, fn_vt)}
+          end
+
           # Propagate through explicit fn.calls
           fn.calls.each do |callee|
+            callee_mname = extract_callee_method_name(callee)
+            non_sharing_method = NON_SHARING_CALL_METHODS.includes?(callee_mname)
+
             resolve_callees(callee).each do |target_fn|
-              if mark_call_shared(target_fn.id, "called by shared function #{fn.id}")
-                changed = true
-              end
-              if !target_fn.owner.empty? && shareable_type?(target_fn.owner)
-                if mark_type_shared(target_fn.owner, "receiver of call #{callee} from shared function #{fn.id}")
+              owner_base = EscapeAnalyzer.base_type_name(target_fn.owner)
+              confined_owner = !target_fn.owner.empty? && (@exclusive_wrapped_types.includes?(target_fn.owner) || @owner_locked_types.includes?(owner_base))
+              next if confined_owner
+              is_mutating = target_fn.effects.includes?(CIR::Effect::LocalMut) ||
+                            target_fn.effects.includes?(CIR::Effect::SharedMut)
+              if !non_sharing_method || is_mutating
+                if mark_call_shared(target_fn.id, "called by shared function #{fn.id}")
                   changed = true
+                end
+              end
+              if !non_sharing_method && is_mutating && !target_fn.owner.empty? && shareable_type?(target_fn.owner)
+                if called_on_non_fresh_receiver?(fn, owner_base, target_fn.name, vt, fresh_locals)
+                  if mark_type_shared(target_fn.owner, "receiver of call #{callee} from shared function #{fn.id}")
+                    changed = true
+                  end
                 end
               end
             end
             # Also if callee references a user type directly (e.g. "Worker#process")
-            if owner = extract_callee_owner(callee)
-              if @types_by_name.has_key?(owner) && shareable_type?(owner)
-                if mark_type_shared(owner, "called via #{callee} from shared function #{fn.id}")
-                  changed = true
+            # unless it's a non-sharing constructor/serialization call, resolved purely read-only,
+            # owned by an exclusively-wrapped Sync::Exclusive / DB::Pool / owner-locked payload type,
+            # or called exclusively on a fresh non-escaping local DTO.
+            unless non_sharing_method
+              resolved = resolve_callees(callee)
+              all_pure = !resolved.empty? && resolved.none? { |t| t.effects.includes?(CIR::Effect::LocalMut) || t.effects.includes?(CIR::Effect::SharedMut) }
+              unless all_pure
+                if owner = extract_callee_owner(callee)
+                  owner_base = EscapeAnalyzer.base_type_name(owner)
+                  if !@exclusive_wrapped_types.includes?(owner) && !@owner_locked_types.includes?(owner_base) && @types_by_name.has_key?(owner) && shareable_type?(owner)
+                    if called_on_non_fresh_receiver?(fn, owner_base, callee_mname, vt, fresh_locals)
+                      if mark_type_shared(owner, "called via #{callee} from shared function #{fn.id}")
+                        changed = true
+                      end
+                    end
+                  end
                 end
               end
             end
@@ -515,6 +1106,17 @@ module CrystalVerifier::Analysis
             changed = true
           end
         end
+      end
+    end
+
+    private def extract_callee_method_name(callee : String) : String
+      base = callee.split('@', 2).first
+      if idx = base.rindex('#')
+        base[(idx + 1)..]
+      elsif idx = base.rindex('.')
+        base[(idx + 1)..]
+      else
+        base
       end
     end
 
@@ -1082,10 +1684,11 @@ module CrystalVerifier::Analysis
       true
     end
 
-    private def mark_referenced_types_shared(type_name : String, reason : String) : Bool
+    private def mark_referenced_types_shared(type_name : String, reason : String, skip_owner_locked : Bool = false) : Bool
       changed = false
       extract_referenced_types(type_name).each do |ref_t|
         next unless shareable_type?(ref_t)
+        next if skip_owner_locked && @owner_locked_types.includes?(EscapeAnalyzer.base_type_name(ref_t))
         if mark_type_shared(ref_t, reason)
           changed = true
         end
@@ -1099,12 +1702,15 @@ module CrystalVerifier::Analysis
         next if member.empty? || member == "Unknown" || member == "Nil"
         base = EscapeAnalyzer.base_type_name(member)
         if member.includes?('(') && member.ends_with?(')')
-          inner = member[(base.size + 1)...-1]
-          EscapeAnalyzer.split_top_level(inner, ',').each do |arg|
-            arg_type = base == "NamedTuple" ? arg.split(':', 2).last.strip : arg.strip
-            # Skip integer literals in StaticArray(T, N)
-            next if arg_type.to_i?
-            results.concat(extract_referenced_types(arg_type))
+          is_exclusive_wrapper = EXCLUSIVE_WRAPPER_BASES.includes?(base) || base.ends_with?("::Pool")
+          unless is_exclusive_wrapper
+            inner = member[(base.size + 1)...-1]
+            EscapeAnalyzer.split_top_level(inner, ',').each do |arg|
+              arg_type = base == "NamedTuple" ? arg.split(':', 2).last.strip : arg.strip
+              # Skip integer literals in StaticArray(T, N)
+              next if arg_type.to_i?
+              results.concat(extract_referenced_types(arg_type))
+            end
           end
         end
         results << member unless GENERIC_CONTAINER_BASES.includes?(base)

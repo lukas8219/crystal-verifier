@@ -1,0 +1,92 @@
+name: Daily Teinaguard Audit
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      target_entrypoint:
+        description: "Entrypoint .cr path to audit (optional if manifest provided)"
+        required: false
+        default: ""
+      target_manifest:
+        description: "Manifest path (e.g. targets/lavinmq.yml)"
+        required: false
+        default: ""
+      max_vcs:
+        description: "Maximum VCs to check with Lean 4"
+        required: false
+        default: "50"
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  daily-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Crystal 1.22.3
+        uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: "1.22.3"
+
+      - name: Install elan (Lean 4)
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "${HOME}/.elan/bin" >> "${GITHUB_PATH}"
+
+      - name: Build verifier and run core checks
+        run: |
+          make bin/crystal-verifier
+          make test
+          make lean
+          make audit-axioms
+          make conformance
+
+      - name: Run daily audit pipeline
+        if: ${{ inputs.target_entrypoint != '' || inputs.target_manifest != '' }}
+        env:
+          TARGET_EP: ${{ inputs.target_entrypoint }}
+          TARGET_MANIFEST: ${{ inputs.target_manifest }}
+          MAX_VCS: ${{ inputs.max_vcs || '50' }}
+        run: |
+          args=(--out-dir reports/daily --max-vcs "${MAX_VCS}")
+          if [[ -n "${TARGET_MANIFEST}" ]]; then
+            args+=(--manifest "${TARGET_MANIFEST}")
+          fi
+          if [[ -f ".teinaguard-baseline.json" ]]; then
+            args+=(--baseline ".teinaguard-baseline.json")
+          fi
+          if [[ -f ".teinaguard-feedback.json" ]]; then
+            args+=(--feedback ".teinaguard-feedback.json")
+          fi
+          if [[ -n "${TARGET_EP}" ]]; then
+            args+=("${TARGET_EP}")
+          fi
+          ./scripts/daily_ci_audit.sh "${args[@]}"
+
+      - name: Upload SARIF to GitHub Code Scanning
+        if: ${{ always() && hashFiles('reports/daily/report.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: reports/daily/report.sarif
+
+      - name: Upload human and AI-agent audit artifacts
+        if: ${{ always() && hashFiles('reports/daily/*') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: teinaguard-daily-report
+          path: |
+            reports/daily/report.sarif
+            reports/daily/report.md
+            reports/daily/report.html
+            reports/daily/agent.json
+            reports/daily/agent_digest.json
+            reports/daily/agent_digest.md
+            reports/daily/auto_verify.json
+          retention-days: 30

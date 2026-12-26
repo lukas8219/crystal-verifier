@@ -186,6 +186,20 @@ module CrystalVerifier::Analysis
           next
         end
 
+        if stmt.kind == "spawn"
+          if cond = stmt.cond
+            walk_expr(fn, cond, var_types, held, scope_ctx, active_fns, caller_fn_id)
+          end
+          empty_held = [] of LockNode
+          if expr = stmt.expr
+            walk_expr(fn, expr, var_types, empty_held, scope_ctx, active_fns, caller_fn_id)
+          end
+          walk_stmts(fn, stmt.body, var_types, empty_held, scope_ctx, active_fns, caller_fn_id)
+          walk_stmts(fn, stmt.else_body, var_types, held, scope_ctx, active_fns, caller_fn_id)
+          walk_stmts(fn, stmt.ensure_body, var_types, held, scope_ctx, active_fns, caller_fn_id)
+          next
+        end
+
         if cond = stmt.cond
           walk_expr(fn, cond, var_types, held, scope_ctx, active_fns, caller_fn_id)
         end
@@ -207,6 +221,27 @@ module CrystalVerifier::Analysis
       active_fns : Set(String),
       caller_fn_id : String,
     ) : Nil
+      is_spawn_call = expr.kind == "call" && (
+        expr.name == "spawn" ||
+        (expr.name == "new" && (
+          (expr.target.try(&.type_name) || "").includes?("Fiber::ExecutionContext::Isolated") ||
+          (expr.target.try(&.name) || "").includes?("Fiber::ExecutionContext::Isolated")
+        ))
+      )
+      if is_spawn_call
+        if target = expr.target
+          walk_expr(fn, target, var_types, held, scope_ctx, active_fns, caller_fn_id)
+        end
+        empty_held = [] of LockNode
+        expr.args.each do |arg|
+          walk_expr(fn, arg, var_types, empty_held, scope_ctx, active_fns, caller_fn_id)
+        end
+        if block = expr.inlined_block
+          walk_stmts(fn, block, var_types, empty_held, scope_ctx, active_fns, caller_fn_id)
+        end
+        return
+      end
+
       if expr.kind == "call" && !held.empty?
         follow_call(fn, expr, var_types, held, scope_ctx, active_fns, caller_fn_id)
       end

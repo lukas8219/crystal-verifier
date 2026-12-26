@@ -105,6 +105,8 @@ module CIR
     property fields : Array(Field)
     @[JSON::Field(emit_null: false)]
     property class_fields : Array(Field)?
+    @[JSON::Field(emit_null: false)]
+    property parents : Array(String)?
     property invariants : Array(String)
     property annotations : Array(String)
     property span : Span
@@ -120,6 +122,7 @@ module CIR
       @variants : Array(String) = [] of String,
       @fields : Array(Field) = [] of Field,
       @class_fields : Array(Field)? = nil,
+      @parents : Array(String)? = nil,
       @invariants : Array(String) = [] of String,
       @annotations : Array(String) = [] of String,
     )
@@ -226,6 +229,8 @@ module CIR
     property drift_hash : String?
     @[JSON::Field(emit_null: false)]
     property is_main : Bool?
+    @[JSON::Field(emit_null: false)]
+    property visibility : String?
 
     def initialize(
       @id : String,
@@ -242,6 +247,7 @@ module CIR
       @calls : Array(String) = [] of String,
       @drift_hash : String? = nil,
       @is_main : Bool? = nil,
+      @visibility : String? = nil,
     )
     end
   end
