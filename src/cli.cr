@@ -1664,8 +1664,8 @@ module CrystalVerifier::CLI
     return 4 if f.rule_id == "MT005"
     return 5 if f.verification_status == "PROVEN_BUG" && f.rule_id == "MT001" && !f.state_root.includes?("@_stats_")
     return 6 if f.verification_status == "PROVEN_BUG" && f.tool == "auto-verify" && f.bug_class == "LEAN_COUNTEREXAMPLE" && HIGH_SIGNAL_VC_RULES.includes?(f.rule_id)
-    return 7 if f.rule_id.in?("BUG001", "BUG003", "BUG005")
-    return 8 if f.rule_id == "BUG002"
+    return 7 if f.rule_id.in?("BUG001", "BUG003", "BUG005", "BUG010", "BUG013")
+    return 8 if f.rule_id.in?("BUG002", "BUG011", "BUG012")
     return 9 if f.verification_status == "PROVEN_BUG" && f.tool == "auto-verify" && f.bug_class == "LEAN_COUNTEREXAMPLE"
     return 10 if f.rule_id == "MT001" && f.state_root.includes?("@_stats_")
     return 11 if f.rule_id == "MT007" || f.verification_status.in?("UNVERIFIED", "STATIC_DETECTED")
