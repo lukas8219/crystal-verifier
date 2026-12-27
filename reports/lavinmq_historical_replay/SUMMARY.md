@@ -624,3 +624,40 @@ Full repros & root causes: [new_bugs_main.md](./new_bugs_main.md). **No upstream
 
 Those 3 `BUILD NOW` subsystems cover **`21/33` (`63.6%`)** of core-8 historical P0 Cat B misses and **`29/41` (`70.7%`)** of core-8 open/manual P0–P2 Cat B bugs (`65` P0–P2 Cat B bugs total).
 
+
+---
+
+## Wave 4 Addendum — Category A Static Analyzers (`BUG010`–`BUG013`, `0824817a`)
+
+Full report, Fix-Delta verification, precision audit, and gate outputs: [cat_a_wave4_lift.md](./cat_a_wave4_lift.md).
+
+Integrated strictly generalist Crystal analyzers **`BUG010` (`ResourceLeakAnalyzer`)**, **`BUG011` (`ToctouAnalyzer`)**, **`BUG012` (`CollectionSafetyAnalyzer`)**, and **`BUG013` (`LockEscapeAnalyzer`)** into `BugHunter#hunt` (`0` domain terms, `0` `.github/` or `lean/` edits), plus 3 generalist FP guards (`Atomic#add`/`sub` counter pairs dropping `main` `BUG011` `71 → 34`, `Hash.new { ... }` default-block ivars, and `Hash#keys`/`#values` fresh-array copies). Replayed 9 tags (`v2.9.2`, `v2.9.3`, `v2.10.7`, `v2.11.0`, `v2.11.1`, `v2.11.2`, `v2.12.1`, `v2.13.0-beta.1`, `main`) with **0 regressions** (`BUG001`–`BUG005` byte-for-byte identical on all 6 overlapping Wave 3b tags).
+
+### Newly Caught Target Bugs (`+9` `CAUGHT_DIRECT`, `4/4` Fixed `CONFIRMED_DISAPPEARED`)
+
+| ID | Sev | Scope / Transition | Rule | Evidence |
+|---|---|---|---|---|
+| **`FIX-017`** | P0 | `v2.9.2 -> v2.9.3` | `BUG013` | `queue.cr:790` `expire_msg` (`@msg_store_lock.synchronize { @msg_store[sp] }` escaped to `@dead_letter.route`); **0** hits in `v2.9.3` (`CONFIRMED_DISAPPEARED`). |
+| **`FIX-067`** | P0 | `v2.10.7 -> v2.11.0` | `BUG010` | `mqtt/retain_store.cr:18` `UNBOUNDED_RESOURCE_HASH_CACHE` (`@files`); **0** hits in `v2.11.0` (`CONFIRMED_DISAPPEARED`). |
+| **`FIX-089`** | P2 | `v2.10.7 -> v2.11.0` | `BUG010` | `priority_queue.cr:73` `migrate_from_single_store` unclosed `old_store`; **0** hits in `v2.11.0` (`CONFIRMED_DISAPPEARED`). |
+| **`FIX-127`** | P2 | `v2.10.7 -> v2.11.0` | `BUG012` | `dead_lettering.cr:52` `cycle?` (`xdeath["reason"]`); **0** hits in `v2.11.0` (`CONFIRMED_DISAPPEARED`). |
+| **`MAN-030`** | P1 | `main` (open) | `BUG012` | `dead_lettering.cr:242` `update_x_death` (`xd["count"]`). |
+| **`MAN-034`** | P1 | `main` (open) | `BUG012` | `exchange.cr:407` `should_delay_message?` (`x_deaths.first`). |
+| **`MAN-077`** | P2 | `main` (open) | `BUG012` | `http/controller/definitions.cr:24` (`headers["Content-Type"]`). |
+| **`MAN-084`** | P3 | `main` (open) | `BUG012` | `http/controller.cr:172` `redirect_back` (`headers["Referer"]`). |
+| **`MAN-094`** | P3 | `main` (open) | `BUG010` | `mqtt/packet_id_log.cr:218` `load` (`PARTIAL_INIT_RESOURCE_LEAK` on `mfile`). |
+
+*(Bonus cluster hit not counted below: `OPEN-059` `definitions.cr:118` `e["internal"]` sits inside `BUG012` `LavinMQ::DefinitionsImporter#e[]` `sup=7` at `:103`.)*
+
+### Before (`1e21a04c`) → Wave 3b (`c2a44c3a`) → Wave 4 (`0824817a`)
+
+| Cohort | Before `D`/`P` (`D+P`) | Wave 3b `D`/`P` (`D+P`) | Wave 4 `D`/`P` (`D+P`) | Direct % (Scope) | D+P % (Scope) | Direct % (Compat) | D+P % (Compat) |
+|---|---|---|---|---|---|---|---|
+| **Upstream Fixed** (`225`/`204`/`186`) | `7`/`5` (`12`) | `10`/`6` (`16`) | **`14`/`6` (`20`)** | `3.43 → 4.90 → 6.86%` | `5.88 → 7.84 → 9.80%` | `3.76 → 5.38 → 7.53%` | `6.45 → 8.60 → 10.75%` |
+| **Manual Audit** (`99`/`98`/`98`) | `17`/`10` (`27`) | `19`/`10` (`29`) | **`24`/`10` (`34`)** | `17.35 → 19.39 → 24.49%` | `27.55 → 29.59 → 34.69%` | `17.35 → 19.39 → 24.49%` | `27.55 → 29.59 → 34.69%` |
+| **Open Upstream** (`63`/`57`/`57`) | `3`/`2` (`5`) | `3`/`2` (`5`) | `3`/`2` (`5`) | `5.26 → 5.26 → 5.26%` | `8.77 → 8.77 → 8.77%` | `5.26 → 5.26 → 5.26%` | `8.77 → 8.77 → 8.77%` |
+| **ALL COMBINED** (`387`/`359`/`341`) | `27`/`17` (`44`) | `32`/`18` (`50`) | **`41`/`18` (`59`)** | `7.52 → 8.91 → 11.42%` | `12.26 → 13.93 → 16.43%` | `7.92 → 9.38 → 12.02%` | `12.90 → 14.66 → 17.30%` |
+
+- **Fixed `CAUGHT_DIRECT` Fix-Delta:** **`14/14` (`100.0%`) `CONFIRMED_DISAPPEARED`**.
+- **Honest `main` volume & FP snapshot:** `BUG010` = `15` (`40.0%` strict FP; `4` TPs, `5` low-impact startup leaks), `BUG011` = `34` (down from `71`, `~60–70%` FP/benign in top-20), `BUG012` = `62` (`85.0%` FP in first 20 despite `5` real hits across full 62 — main gaps are field-level `Hash.new { ... }` initializers and CIR `Hash.new(default)`/`initial_capacity` aliasing), `BUG013` = `4` (`0` TPs on `main` post-`FIX-017` lease refactor; caught P0 `FIX-017` on `v2.9.2`).
+- **Additional unreported findings on `main` (no upstream issues opened):** `definitions.cr:255` (`BUG012` missing keys on `operator_policy` import), `mqtt/retain_store.cr:25` and `clustering/raft_runner.cr:18` (`BUG010` minor startup partial-init leaks), plus architectural FD-pressure note on `clustering/replication/client.cr:115`.
