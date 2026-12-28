@@ -1,0 +1,129 @@
+{
+  "tags": [
+    {
+      "tag": "v2.9.0",
+      "series": "2.9",
+      "role": "baseline_pre_fix"
+    },
+    {
+      "tag": "v2.9.1",
+      "series": "2.9",
+      "role": "release"
+    },
+    {
+      "tag": "v2.9.2",
+      "series": "2.9",
+      "role": "release"
+    },
+    {
+      "tag": "v2.9.3",
+      "series": "2.9",
+      "role": "release"
+    },
+    {
+      "tag": "v2.9.4",
+      "series": "2.9",
+      "role": "release"
+    },
+    {
+      "tag": "v2.9.5",
+      "series": "2.9",
+      "role": "release"
+    },
+    {
+      "tag": "v2.10.0",
+      "series": "2.9",
+      "role": "release"
+    },
+    {
+      "tag": "v2.10.1",
+      "series": "2.10",
+      "role": "release"
+    },
+    {
+      "tag": "v2.10.2",
+      "series": "2.10",
+      "role": "release"
+    },
+    {
+      "tag": "v2.10.3",
+      "series": "2.10",
+      "role": "release"
+    },
+    {
+      "tag": "v2.10.4",
+      "series": "2.10",
+      "role": "release"
+    },
+    {
+      "tag": "v2.10.5",
+      "series": "2.10",
+      "role": "release"
+    },
+    {
+      "tag": "v2.10.6",
+      "series": "2.10",
+      "role": "release"
+    },
+    {
+      "tag": "v2.10.7",
+      "series": "2.10",
+      "role": "release"
+    },
+    {
+      "tag": "v2.11.0",
+      "series": "2.10",
+      "role": "release"
+    },
+    {
+      "tag": "v2.11.1",
+      "series": "2.11",
+      "role": "release"
+    },
+    {
+      "tag": "v2.11.2",
+      "series": "2.11",
+      "role": "release"
+    },
+    {
+      "tag": "v2.11.3",
+      "series": "2.11",
+      "role": "release"
+    },
+    {
+      "tag": "v2.12.0",
+      "series": "2.11",
+      "role": "release"
+    },
+    {
+      "tag": "v2.12.1",
+      "series": "2.12",
+      "role": "release"
+    },
+    {
+      "tag": "v2.13.0-beta.1",
+      "series": "2.12",
+      "role": "prerelease"
+    },
+    {
+      "tag": "main",
+      "series": "2.13-main",
+      "role": "branch_head",
+      "commit": "22e14a3be8c2bf6c35dc084bc1844d863060b230"
+    }
+  ],
+  "crystal_slices": [
+    "amqp_client_channel",
+    "auth_vhost",
+    "clustering_other",
+    "dead_lettering",
+    "definitions",
+    "federation_shovel",
+    "http_mgmt",
+    "mqtt",
+    "other",
+    "queue_lifecycle",
+    "raft_replication",
+    "storage"
+  ]
+}

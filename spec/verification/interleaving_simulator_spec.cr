@@ -96,7 +96,47 @@ describe Sim do
     hit = verified.find { |v| v.finding.rule_id == "MT005" && v.finding.state_root == "Registry::@@map" }
     hit.should_not be_nil
     hit.not_nil!.verification_status.should eq(Sim::STATUS_PROVEN)
-    hit.not_nil!.bug_class.should eq("PROVEN_TOCTOU_YIELD_REENTRANCY")
+    hit.not_nil!.bug_class.should eq("PROVEN_COLLECTION_CORRUPTION")
+  end
+
+  it "proves PROVEN_TOCTOU_YIELD_REENTRANCY on Concurrent-mode MT005 read -> yield -> clear" do
+    sp1 = CIR::Span.new("coop.cr", 10, 1)
+    sp2 = CIR::Span.new("coop.cr", 11, 1)
+    sp3 = CIR::Span.new("coop.cr", 12, 1)
+    fn = CIR::Function.new(
+      id: "CoopRegistry.close_all",
+      owner: "CoopRegistry",
+      name: "close_all",
+      params: [] of CIR::Param,
+      return_type: "Nil",
+      effects: [CIR::Effect::SharedMut, CIR::Effect::CanYield],
+      body: [
+        CIR::Stmt.new(kind: "expr", expr: CIR::Expr.new(kind: "call", type_name: "Int32", name: "size", target: CIR::Expr.new(kind: "cvar", name: "@@map", type_name: "Hash(String, Int32)", span: sp1), span: sp1), span: sp1),
+        CIR::Stmt.new(kind: "expr", expr: CIR::Expr.new(kind: "call", type_name: "Nil", name: "yield", target: CIR::Expr.new(kind: "const", name: "Fiber", type_name: "Fiber.class", span: sp2), span: sp2), span: sp2),
+        CIR::Stmt.new(kind: "expr", expr: CIR::Expr.new(kind: "call", type_name: "Hash(String, Int32)", name: "clear", target: CIR::Expr.new(kind: "cvar", name: "@@map", type_name: "Hash(String, Int32)", span: sp3), span: sp3), span: sp3),
+      ],
+      span: sp1,
+    )
+    mod = CIR::Module.new(entrypoint: "coop.cr", drift_hash: "0" * 64, types: [] of CIR::TypeDef, functions: [fn])
+    finding = CrystalVerifier::Analysis::ClusteredFinding.new(
+      repo: "spec",
+      commit: "0",
+      fingerprint: "fp_coop_mt005",
+      rule_id: "MT005",
+      migration_tier: "Tier3_CooperativeOnly",
+      state_root: "CoopRegistry::@@map",
+      context_mode: "Concurrent",
+      locks_on_write: [] of String,
+      locks_on_read: [] of String,
+      effects: ["SharedRead", "SharedMut", "CanYield"],
+      witness_write: CrystalVerifier::Analysis::WitnessSite.new("coop.cr", 10, "close_all"),
+      witness_conflict: CrystalVerifier::Analysis::WitnessSite.new("coop.cr", 12, "close_all"),
+      suppressed_sites_count: 0,
+      suggested_fix: "snapshot",
+    )
+    res = Sim.new(mod).verify_one(finding)
+    res.verification_status.should eq(Sim::STATUS_PROVEN)
+    res.bug_class.should eq("PROVEN_TOCTOU_YIELD_REENTRANCY")
   end
 
   it "proves PROVEN_ABBA_DEADLOCK on same-fiber AB-BA lock cycle" do
@@ -320,5 +360,49 @@ describe Sim do
     res = Sim.new(mod).verify_one(finding)
     res.verification_status.should eq(Sim::STATUS_TRIAGE)
     res.trace.should be_empty
+  end
+
+  it "never returns REFUTED_SAFE for unlocked Parallel findings (including MT005)" do
+    sp1 = CIR::Span.new("hub.cr", 10, 1)
+    sp2 = CIR::Span.new("hub.cr", 20, 1)
+    fn_a = CIR::Function.new(
+      id: "Hub#add_item",
+      owner: "Hub",
+      name: "add_item",
+      params: [] of CIR::Param,
+      return_type: "Nil",
+      effects: [CIR::Effect::SharedMut],
+      body: [CIR::Stmt.new(kind: "ivar_assign", target: "@entries", expr: CIR::Expr.new(kind: "lit_int", type_name: "Int32", value: JSON::Any.new(1_i64), span: sp1), span: sp1)],
+      span: sp1,
+    )
+    fn_b = CIR::Function.new(
+      id: "Hub#clear_items",
+      owner: "Hub",
+      name: "clear_items",
+      params: [] of CIR::Param,
+      return_type: "Nil",
+      effects: [CIR::Effect::SharedRead],
+      body: [CIR::Stmt.new(kind: "expr", expr: CIR::Expr.new(kind: "ivar", name: "@entries", type_name: "Int32", span: sp2), span: sp2)],
+      span: sp2,
+    )
+    mod = CIR::Module.new(entrypoint: "hub.cr", drift_hash: "0" * 64, types: [] of CIR::TypeDef, functions: [fn_a, fn_b])
+    finding = CrystalVerifier::Analysis::ClusteredFinding.new(
+      repo: "spec",
+      commit: "0",
+      fingerprint: "fp_unlocked_mt005",
+      rule_id: "MT005",
+      migration_tier: "Tier3_CooperativeOnly",
+      state_root: "Hub#@entries",
+      context_mode: "Parallel",
+      locks_on_write: [] of String,
+      locks_on_read: [] of String,
+      effects: ["SharedMut", "CanYield"],
+      witness_write: CrystalVerifier::Analysis::WitnessSite.new("hub.cr", 10, "add_item"),
+      witness_conflict: CrystalVerifier::Analysis::WitnessSite.new("hub.cr", 20, "clear_items"),
+      suppressed_sites_count: 0,
+      suggested_fix: "guard",
+    )
+    res = Sim.new(mod).verify_one(finding)
+    res.verification_status.should_not eq(Sim::STATUS_REFUTED)
   end
 end
