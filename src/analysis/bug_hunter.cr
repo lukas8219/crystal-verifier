@@ -51,7 +51,7 @@ module CrystalVerifier::Analysis
     end
   end
 
-  # General CIR static bug hunter covering BUG001-BUG009 with dominating
+  # General CIR static bug hunter covering BUG001-BUG009, BUG014 with dominating
   # path-guard tracking and Tricorder-style state-root clustering.
   class BugHunter
     RULE_DIV_BY_ZERO        = "BUG001"
@@ -63,6 +63,7 @@ module CrystalVerifier::Analysis
     RULE_HOST_SUFFIX_NO_DOT = "BUG007"
     RULE_SEMANTIC_CONTRACT  = "BUG008"
     RULE_EMPTY_RESCUE       = "BUG009"
+    RULE_FS_TOCTOU          = "BUG014"
 
     BLOCKING_CALL_NAMES = Set{
       "sleep", "receive", "receive?", "gets", "read_line", "connect",
@@ -94,6 +95,8 @@ module CrystalVerifier::Analysis
       "UInt64"  => {64, false},
       "UInt128" => {128, false},
     }
+
+    FLOAT_TYPES = Set{"Float32", "Float64"}
 
     NON_NUMERIC_STDLIB_TYPES = Set{
       "String", "Bool", "Symbol", "Regex", "Time", "URI", "Path",
@@ -136,6 +139,10 @@ module CrystalVerifier::Analysis
       property const_sizes : Hash(String, BigInt)
       property host_vars : Set(String)
       property eq_guarded_hosts : Set(String)
+      property float_not_nan : Set(String)
+      property float_lower_bounded : Set(String)
+      property float_upper_bounded : Set(String)
+      property checked_file_exists : Set(String)
 
       def initialize(
         @nonzero = Set(String).new,
@@ -147,6 +154,10 @@ module CrystalVerifier::Analysis
         @const_sizes = {} of String => BigInt,
         @host_vars = Set(String).new,
         @eq_guarded_hosts = Set(String).new,
+        @float_not_nan = Set(String).new,
+        @float_lower_bounded = Set(String).new,
+        @float_upper_bounded = Set(String).new,
+        @checked_file_exists = Set(String).new,
       )
       end
 
@@ -161,6 +172,10 @@ module CrystalVerifier::Analysis
           @const_sizes.dup,
           @host_vars.dup,
           @eq_guarded_hosts.dup,
+          @float_not_nan.dup,
+          @float_lower_bounded.dup,
+          @float_upper_bounded.dup,
+          @checked_file_exists.dup,
         )
       end
 
@@ -174,6 +189,10 @@ module CrystalVerifier::Analysis
         @const_sizes = other.const_sizes
         @host_vars = other.host_vars
         @eq_guarded_hosts = other.eq_guarded_hosts
+        @float_not_nan = other.float_not_nan
+        @float_lower_bounded = other.float_lower_bounded
+        @float_upper_bounded = other.float_upper_bounded
+        @checked_file_exists = other.checked_file_exists
       end
 
       def intersect_with(other : PathFacts) : Nil
@@ -183,6 +202,10 @@ module CrystalVerifier::Analysis
         @non_negative = @non_negative & other.non_negative
         @host_vars = @host_vars & other.host_vars
         @eq_guarded_hosts = @eq_guarded_hosts & other.eq_guarded_hosts
+        @float_not_nan = @float_not_nan & other.float_not_nan
+        @float_lower_bounded = @float_lower_bounded & other.float_lower_bounded
+        @float_upper_bounded = @float_upper_bounded & other.float_upper_bounded
+        @checked_file_exists = @checked_file_exists & other.checked_file_exists
         merged_ranges = {} of String => IntRange
         @ranges.each do |k, tr|
           if er = other.ranges[k]?
@@ -197,6 +220,15 @@ module CrystalVerifier::Analysis
           end
         end
         @const_sizes = merged_sizes
+      end
+
+      def invalidate(target : String) : Nil
+        prefix = "#{target}."
+        {@non_negative, @float_not_nan, @float_lower_bounded, @float_upper_bounded, @checked_file_exists, @host_vars, @bounded, @nonzero}.each do |set|
+          set.reject! { |k| k == target || k.starts_with?(prefix) }
+        end
+        @ranges.reject! { |k, _| k == target || k.starts_with?(prefix) }
+        @const_sizes.reject! { |k, _| k == target || k.starts_with?(prefix) }
       end
     end
 
@@ -457,7 +489,10 @@ module CrystalVerifier::Analysis
     end
 
     private def update_assign_facts(t : String, e : CIR::Expr, vt : Hash(String, String), facts : PathFacts) : Nil
-      facts.non_negative.delete(t)
+      facts.invalidate(t)
+      if !t.starts_with?('@') && !t.starts_with?('$') && non_negative_stdlib_call?(e)
+        facts.non_negative << t
+      end
       if e.kind.in?("lit_int", "lit_string", "lit_bool") || (e.kind == "call" && e.name == "new")
         facts.non_nil << t
         facts.yielded_since_check.delete(t)
@@ -552,7 +587,24 @@ module CrystalVerifier::Analysis
           end
         end
       elsif expr.kind == "call"
+        if (del_key = file_delete_target_key(expr)) && facts.checked_file_exists.includes?(del_key)
+          emit(
+            RULE_FS_TOCTOU,
+            "medium",
+            "FILESYSTEM_TOCTOU",
+            "#{fn.owner}##{fn.name}:#{del_key}",
+            fn,
+            expr.span,
+            "Check-then-delete TOCTOU race: `File.#{expr.name}(#{del_key})` guarded by `File.exists?`/`File.file?`; the file may change between check and delete.",
+            "Replace with `File.delete?(#{del_key})` directly (handles missing files atomically without a prior stat check).",
+          )
+        end
         mname = expr.name || ""
+        if expr.args.empty? && CAST_TARGET_TYPES.has_key?(mname)
+          if (src = expr.target) && FLOAT_TYPES.includes?(resolve_operand_type(fn, src, vt))
+            check_narrowing_cast(fn, expr, vt, facts)
+          end
+        end
 
         check_unanchored_regex(fn, expr, vt, facts, in_guard, to_int_targets)
         check_host_suffix_no_dot(fn, expr, vt, facts)
@@ -632,11 +684,13 @@ module CrystalVerifier::Analysis
     end
 
     CAST_TARGET_TYPES = {
+      "to_i"    => "Int32",
       "to_i8"   => "Int8",
       "to_i16"  => "Int16",
       "to_i32"  => "Int32",
       "to_i64"  => "Int64",
       "to_i128" => "Int128",
+      "to_u"    => "UInt32",
       "to_u8"   => "UInt8",
       "to_u16"  => "UInt16",
       "to_u32"  => "UInt32",
@@ -766,6 +820,12 @@ module CrystalVerifier::Analysis
             end
           end
         end
+      end
+
+      if non_negative_stdlib_call?(expr)
+        t = resolve_operand_type_simple(expr, vt)
+        hi = BugHunter.type_bounds(t).try(&.[1]) || BigInt.new(Int64::MAX)
+        return {BigInt.new(0), hi}
       end
 
       if expr.kind == "call" && expr.name == "clamp" && expr.args.size == 2
@@ -967,11 +1027,34 @@ module CrystalVerifier::Analysis
               else
                 ""
               end
-      src_info = INT_INFO[src_t]?
       dst_info = INT_INFO[dst_t]?
-      return unless src_info && dst_info
-      src_w, src_s = src_info
+      return unless dst_info
       dst_w, dst_s = dst_info
+
+      if FLOAT_TYPES.includes?(src_t)
+        return if src.kind == "lit_float"
+        key = expr_fact_key(src) || src.name
+        if key && facts.float_not_nan.includes?(key) && facts.float_lower_bounded.includes?(key) && facts.float_upper_bounded.includes?(key)
+          return
+        end
+        label = key || src.kind
+        min_bound = dst_s ? "#{dst_t}::MIN" : "0"
+        emit(
+          RULE_NARROWING_CAST,
+          "medium",
+          "UNGUARDED_NARROWING_CAST",
+          "#{fn.owner}##{fn.name}:#{key || dst_t}",
+          fn,
+          expr.span,
+          "Unchecked float-to-integer cast from `#{src_t}` to `#{dst_t}` on `#{label}` without a dominating finite/range check (raises on NaN, Infinity, or out-of-range values).",
+          "Guard with `#{key || "val"}.finite? && #{key || "val"} >= #{min_bound} && #{key || "val"} <= #{dst_t}::MAX` before converting to `#{dst_t}`.",
+        )
+        return
+      end
+
+      src_info = INT_INFO[src_t]?
+      return unless src_info
+      src_w, src_s = src_info
       narrowing = src_w > dst_w || (src_s && !dst_s)
       return unless narrowing
 
@@ -985,9 +1068,10 @@ module CrystalVerifier::Analysis
       name = src.name
       key = expr_fact_key(src) || name
       return if key && facts.bounded.includes?(key)
-      # Pure signed-to-unsigned cast (same or wider bit width) is safe when guaranteed >= 0.
-      if src_w <= dst_w && src_s && !dst_s && non_negative_expr?(src, vt, facts)
-        return
+      # Mirror PathEnv's IO.copy(...) >= 0 contract and pure signed->unsigned non-negative checks.
+      if src_w <= dst_w && src_s && !dst_s
+        return if non_negative_stdlib_call?(src)
+        return if non_negative_expr?(src, vt, facts)
       end
       msg, fix = if src_w <= dst_w && src_s && !dst_s
                    {
@@ -1710,6 +1794,49 @@ module CrystalVerifier::Analysis
       scan_explicit_locks(expr.inlined_block.not_nil!, in_ensure, &blk) if expr.inlined_block
     end
 
+    private def non_negative_stdlib_call?(expr : CIR::Expr) : Bool
+      return false unless expr.kind == "call" && expr.name == "copy"
+      obj = expr.target || return false
+      tname = obj.type_name
+      tlabel = (obj.name || "").lstrip(':')
+      tname == "IO" || tname.starts_with?("IO::") || tname == "IO.class" || tlabel == "IO"
+    end
+
+    private def file_receiver?(expr : CIR::Expr) : Bool
+      tname = expr.type_name
+      tlabel = (expr.name || "").lstrip(':')
+      tname == "File.class" || (expr.kind == "const" && tlabel == "File")
+    end
+
+    private def file_exists_predicate_key(expr : CIR::Expr) : String?
+      return nil unless expr.kind == "call" && expr.name.try(&.in?("exists?", "file?")) && expr.args.size == 1
+      tgt = expr.target || return nil
+      return nil unless file_receiver?(tgt)
+      expr_fact_key(expr.args[0])
+    end
+
+    private def file_delete_target_key(expr : CIR::Expr) : String?
+      return nil unless expr.kind == "call" && expr.name.try(&.in?("delete", "unlink")) && expr.args.size == 1
+      tgt = expr.target || return nil
+      return nil unless file_receiver?(tgt)
+      expr_fact_key(expr.args[0])
+    end
+
+    private def finite_numeric_bound?(expr : CIR::Expr) : Bool
+      case expr.kind
+      when "lit_int"
+        true
+      when "lit_float"
+        raw = expr.value.try(&.to_s) || ""
+        !raw.includes?("Infinity") && !raw.includes?("NaN")
+      when "const"
+        n = expr.name || ""
+        (n.ends_with?("::MAX") || n.ends_with?("::MIN")) && !n.includes?("Float")
+      else
+        false
+      end
+    end
+
     private def apply_cond_facts(cond : CIR::Expr, facts : PathFacts, positive : Bool, vt : Hash(String, String) = {} of String => String) : Nil
       if cond.kind == "prim" && cond.op == CIR::PrimOp::BoolNot && (inner = cond.args.first?)
         apply_cond_facts(inner, facts, positive: !positive, vt: vt)
@@ -1736,6 +1863,14 @@ module CrystalVerifier::Analysis
             end
           end
         end
+        if blk.size == 2
+          first, last = blk[0], blk[1]
+          if first.kind == "assign" && (t = first.target) && (rhs = first.expr) &&
+             last.kind == "expr" && (le = last.expr) && le.kind == "var" && le.name == t
+            apply_cond_facts(rhs, facts, positive: positive, vt: vt)
+            return
+          end
+        end
         if last = blk.last
           if last.kind == "expr" && (le = last.expr)
             apply_cond_facts(le, facts, positive: positive, vt: vt)
@@ -1760,7 +1895,17 @@ module CrystalVerifier::Analysis
           if recv_name = cond.target.try(&.name)
             facts.nonzero << recv_name
           end
-        elsif cond.args.empty? && !m.in?("nil?", "zero?", "empty?") && positive
+        elsif m == "finite?" && positive
+          if (tgt = cond.target) && (key = expr_fact_key(tgt))
+            facts.float_not_nan << key
+          end
+        elsif m == "negative?" && !positive
+          if (tgt = cond.target) && (key = expr_fact_key(tgt))
+            facts.float_lower_bounded << key
+          end
+        elsif positive && (file_key = file_exists_predicate_key(cond))
+          facts.checked_file_exists << file_key
+        elsif cond.args.empty? && !m.in?("nil?", "zero?", "empty?", "finite?", "negative?") && positive
           if key = expr_fact_key(cond)
             facts.non_nil << key
             facts.yielded_since_check.delete(key)
@@ -1782,6 +1927,39 @@ module CrystalVerifier::Analysis
             end
           end
           return
+        end
+        if (lhs_key = expr_fact_key(lhs)) && finite_numeric_bound?(rhs)
+          if op.in?(CIR::PrimOp::Lt, CIR::PrimOp::Lte)
+            if positive
+              facts.float_not_nan << lhs_key
+              facts.float_upper_bounded << lhs_key
+            else
+              facts.float_lower_bounded << lhs_key
+            end
+          elsif op.in?(CIR::PrimOp::Gt, CIR::PrimOp::Gte)
+            if positive
+              facts.float_not_nan << lhs_key
+              facts.float_lower_bounded << lhs_key
+            else
+              facts.float_upper_bounded << lhs_key
+            end
+          end
+        elsif (rhs_key = expr_fact_key(rhs)) && finite_numeric_bound?(lhs)
+          if op.in?(CIR::PrimOp::Gt, CIR::PrimOp::Gte)
+            if positive
+              facts.float_not_nan << rhs_key
+              facts.float_upper_bounded << rhs_key
+            else
+              facts.float_lower_bounded << rhs_key
+            end
+          elsif op.in?(CIR::PrimOp::Lt, CIR::PrimOp::Lte)
+            if positive
+              facts.float_not_nan << rhs_key
+              facts.float_lower_bounded << rhs_key
+            else
+              facts.float_upper_bounded << rhs_key
+            end
+          end
         end
         if op == CIR::PrimOp::Eq && !positive && host_expr?(lhs, vt, facts) && rhs.kind == "lit_string"
           if lit = rhs.value.try(&.as_s?)

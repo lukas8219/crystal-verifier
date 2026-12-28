@@ -1594,6 +1594,146 @@ describe "ST -> MT high-signal / low-noise concurrency auditing" do
     end
   end
 
+  describe "callback block-parameter scoping and const: mutable collection parity" do
+    it "does not mark per-invocation callback block params as shared while still catching outer captures and nested spawns" do
+      src = <<-CR
+        class ScratchBuf
+          def initialize
+            @data = [] of String
+          end
+
+          def append(v : String)
+            @data << v
+          end
+        end
+
+        class FrameCtx
+          property scratch : ScratchBuf
+
+          def initialize
+            @scratch = ScratchBuf.new
+          end
+        end
+
+        class Emitter
+          def on_message(&block : FrameCtx ->)
+          end
+        end
+
+        emitter = Emitter.new
+        shared_log = [] of String
+
+        emitter.on_message do |ctx|
+          ctx.scratch.append("local")
+          shared_log << "event"
+        end
+        CR
+
+      findings = audit_crystal_source(src)
+      findings.any? { |f| f.state_root == "ScratchBuf#@data" }.should be_false
+      findings.any? { |f| f.state_root == "<main>:shared_log" }.should be_true
+
+      nested_spawn_src = <<-CR
+        class JobBag
+          def initialize
+            @items = [] of String
+          end
+
+          def add(v : String)
+            @items << v
+          end
+        end
+
+        class WorkerHost
+          def on_message(&block : JobBag ->)
+          end
+        end
+
+        host = WorkerHost.new
+        host.on_message do |bag|
+          spawn { bag.add("a") }
+          spawn { bag.add("b") }
+        end
+        CR
+
+      nested_findings = audit_crystal_source(nested_spawn_src)
+      nested_findings.any? { |f| f.state_root == "JobBag#@items" }.should be_true
+    end
+
+    it "flags mutated const collections as MT002 and stays quiet on read-only const collections" do
+      src = <<-CR
+        MUT_REGISTRY = [] of String
+        READ_ONLY_LIST = ["alpha", "beta"]
+
+        class Coordinator
+          def add_entry(v : String)
+            MUT_REGISTRY.push(v)
+          end
+
+          def allowed?(v : String) : Bool
+            READ_ONLY_LIST.includes?(v)
+          end
+        end
+
+        c = Coordinator.new
+        spawn { c.add_entry("x") }
+        spawn { puts c.allowed?("alpha") }
+        CR
+
+      findings = audit_crystal_source(src, extra_shared_roots: ["Coordinator"])
+      findings.any? { |f| f.rule_id == "MT002" && f.state_root == "const:MUT_REGISTRY" }.should be_true
+      findings.any? { |f| f.state_root.includes?("READ_ONLY_LIST") }.should be_false
+    end
+
+    it "does not mark a shadowed callback block_param as escaping an outer local in EscapeAnalyzer" do
+      sp = CIR::Span.new("app.cr", 1, 1)
+      fn = CIR::Function.new(
+        id: "run_cb",
+        owner: "Main",
+        name: "run_cb",
+        params: [] of CIR::Param,
+        return_type: "Nil",
+        effects: [] of CIR::Effect,
+        body: [
+          CIR::Stmt.new(
+            kind: "assign",
+            target: "item",
+            expr: CIR::Expr.new(kind: "call", type_name: "String", name: "new", span: sp),
+            span: sp,
+          ),
+          CIR::Stmt.new(
+            kind: "expr",
+            expr: CIR::Expr.new(
+              kind: "call",
+              type_name: "Nil",
+              name: "connect_listen",
+              block_params: ["item"],
+              inlined_block: [
+                CIR::Stmt.new(
+                  kind: "expr",
+                  expr: CIR::Expr.new(
+                    kind: "call",
+                    type_name: "Nil",
+                    name: "puts",
+                    args: [CIR::Expr.new(kind: "var", type_name: "String", name: "item", span: sp)],
+                    span: sp,
+                  ),
+                  span: sp,
+                ),
+              ],
+              span: sp,
+            ),
+            span: sp,
+          ),
+        ],
+        span: sp,
+      )
+      mod = CIR::Module.new(entrypoint: "app.cr", drift_hash: "0" * 64, types: [] of CIR::TypeDef, functions: [fn])
+      esc = CrystalVerifier::Analysis::EscapeAnalyzer.new(mod).analyze
+      esc.escaped_local?("run_cb", "item").should be_false
+    end
+  end
+
   describe "A1: mutable constant collection roots" do
     it "reports MT002 races on mutable top-level and module-scoped Hash/Array constants while ignoring immutable constants" do
       source = <<-CR
