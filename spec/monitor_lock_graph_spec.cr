@@ -865,4 +865,88 @@ describe CrystalVerifier::Analysis::LockGraph do
 
     CrystalVerifier::Analysis::LockGraph.analyze(mod).should be_empty
   end
+
+  it "MT005 suppresses pure/read-only/enum/atomic/logger/container calls while still flagging external callbacks" do
+    sp = make_span("svc.cr", 1)
+    svc_td = CIR::TypeDef.new(
+      name: "Service",
+      kind: CIR::TypeKind::Class,
+      span: sp,
+      fields: [
+        CIR::Field.new(name: "@lock", type_name: "Mutex", span: sp),
+        CIR::Field.new(name: "@counter", type_name: "Atomic(Int32)", span: sp),
+        CIR::Field.new(name: "@items", type_name: "Hash(String, Int32)", span: sp),
+        CIR::Field.new(name: "@sink", type_name: "EventSink", span: sp),
+        CIR::Field.new(name: "@reader", type_name: "StateReader", span: sp),
+      ],
+    )
+    enum_td = CIR::TypeDef.new(name: "Mode", kind: CIR::TypeKind::Enum, span: sp)
+    reader_td = CIR::TypeDef.new(
+      name: "StateReader",
+      kind: CIR::TypeKind::Class,
+      span: sp,
+      fields: [CIR::Field.new(name: "@flag", type_name: "Bool", span: sp)],
+    )
+    reader_fn = CIR::Function.new(
+      id: "StateReader#flag?",
+      owner: "StateReader",
+      name: "flag?",
+      params: [] of CIR::Param,
+      return_type: "Bool",
+      effects: [CIR::Effect::SharedRead],
+      body: [CIR::Stmt.new(kind: "return", expr: CIR::Expr.new(kind: "ivar", type_name: "Bool", name: "@flag", span: sp), span: sp)],
+      span: sp,
+    )
+    outer_fn = CIR::Function.new(
+      id: "Service#outer",
+      owner: "Service",
+      name: "outer",
+      params: [] of CIR::Param,
+      return_type: "Nil",
+      effects: [CIR::Effect::SharedMut],
+      body: [
+        CIR::Stmt.new(
+          kind: "sync",
+          lock_name: "@lock",
+          lock_is_reentrant: true,
+          body: [
+            CIR::Stmt.new(kind: "expr", expr: CIR::Expr.new(kind: "call", type_name: "Nil", name: "inner", span: make_span("svc.cr", 12)), span: make_span("svc.cr", 12)),
+          ],
+          span: make_span("svc.cr", 11),
+        ),
+      ],
+      span: make_span("svc.cr", 10),
+    )
+    inner_fn = CIR::Function.new(
+      id: "Service#inner",
+      owner: "Service",
+      name: "inner",
+      params: [CIR::Param.new("data", "String"), CIR::Param.new("mode", "Mode")],
+      return_type: "Nil",
+      effects: [CIR::Effect::SharedMut],
+      body: [
+        CIR::Stmt.new(kind: "sync", lock_name: "@lock", lock_is_reentrant: true, body: [] of CIR::Stmt, span: make_span("svc.cr", 20)),
+        # Benign calls after inner reentrant sync exits:
+        CIR::Stmt.new(kind: "expr", expr: CIR::Expr.new(kind: "call", type_name: "Int32", name: "bytesize", target: CIR::Expr.new(kind: "var", type_name: "String", name: "data", span: make_span("svc.cr", 21)), span: make_span("svc.cr", 21)), span: make_span("svc.cr", 21)),
+        CIR::Stmt.new(kind: "expr", expr: CIR::Expr.new(kind: "call", type_name: "Int32", name: "add", target: CIR::Expr.new(kind: "ivar", type_name: "Atomic(Int32)", name: "@counter", span: make_span("svc.cr", 22)), span: make_span("svc.cr", 22)), span: make_span("svc.cr", 22)),
+        CIR::Stmt.new(kind: "expr", expr: CIR::Expr.new(kind: "call", type_name: "Bool", name: "===", target: CIR::Expr.new(kind: "var", type_name: "Mode", name: "mode", span: make_span("svc.cr", 23)), span: make_span("svc.cr", 23)), span: make_span("svc.cr", 23)),
+        CIR::Stmt.new(kind: "expr", expr: CIR::Expr.new(kind: "call", type_name: "Nil", name: "info", target: CIR::Expr.new(kind: "const", type_name: "Log.class", name: "Log", span: make_span("svc.cr", 24)), span: make_span("svc.cr", 24)), span: make_span("svc.cr", 24)),
+        CIR::Stmt.new(kind: "expr", expr: CIR::Expr.new(kind: "call", type_name: "Int32?", name: "delete", target: CIR::Expr.new(kind: "ivar", type_name: "Hash(String, Int32)", name: "@items", span: make_span("svc.cr", 25)), span: make_span("svc.cr", 25)), span: make_span("svc.cr", 25)),
+        CIR::Stmt.new(kind: "expr", expr: CIR::Expr.new(kind: "call", type_name: "Bool", name: "flag?", target: CIR::Expr.new(kind: "ivar", type_name: "StateReader", name: "@reader", span: make_span("svc.cr", 26)), span: make_span("svc.cr", 26)), span: make_span("svc.cr", 26)),
+        # Genuine external call that must still trigger MT005:
+        CIR::Stmt.new(kind: "expr", expr: CIR::Expr.new(kind: "call", type_name: "Nil", name: "notify", target: CIR::Expr.new(kind: "ivar", type_name: "EventSink", name: "@sink", span: make_span("svc.cr", 27)), span: make_span("svc.cr", 27)), span: make_span("svc.cr", 27)),
+      ],
+      span: make_span("svc.cr", 19),
+    )
+
+    mod = CIR::Module.new(
+      entrypoint: "svc.cr",
+      drift_hash: "mt5f",
+      types: [svc_td, enum_td, reader_td],
+      functions: [reader_fn, outer_fn, inner_fn],
+    )
+    diags = CrystalVerifier::Analysis::MonitorAnalyzer.new(mod).check_reentrant_holds
+    diags.size.should eq(1)
+    diags.first.message.should contain("@sink.notify")
+  end
 end

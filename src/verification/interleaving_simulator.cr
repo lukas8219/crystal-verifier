@@ -202,7 +202,7 @@ module CrystalVerifier::Verification
       steps1 = cap_steps(steps1, MAX_STEPS_PER_FIBER)
       steps2 = cap_steps(steps2, MAX_STEPS_PER_FIBER)
 
-      cooperative = finding.context_mode == "Concurrent" || finding.rule_id == "MT005"
+      cooperative = finding.context_mode == "Concurrent"
       is_parallel = !cooperative && finding.context_mode != "Isolated"
 
       status, bug_class, summary, explored, trace = run_bfs(
@@ -217,6 +217,11 @@ module CrystalVerifier::Verification
       if status == STATUS_REFUTED && used_synthetic
         status = STATUS_TRIAGE
         summary = "Insufficient CIR witness body to prove or refute schedule safety."
+      elsif status == STATUS_REFUTED && is_parallel &&
+            finding.locks_on_write.empty? && finding.locks_on_read.empty? &&
+            !both_sides_acquire_common_lock?(steps1, steps2)
+        status = STATUS_TRIAGE
+        summary = "Unsynchronized parallel finding cannot be refuted safe without a common lock protecting both accesses (#{explored} states explored)."
       end
 
       VerifiedFinding.new(
@@ -227,6 +232,12 @@ module CrystalVerifier::Verification
         states_explored: explored,
         trace: trace,
       )
+    end
+
+    private def both_sides_acquire_common_lock?(steps1 : Array(SimStep), steps2 : Array(SimStep)) : Bool
+      locks1 = steps1.select { |s| s.kind == OpKind::AcquireLock }.map(&.target).to_set
+      return false if locks1.empty?
+      steps2.any? { |s| s.kind == OpKind::AcquireLock && locks1.includes?(s.target) }
     end
 
     private def verify_lock_cycle(finding : Analysis::ClusteredFinding) : VerifiedFinding

@@ -1684,5 +1684,171 @@ describe "ST -> MT high-signal / low-noise concurrency auditing" do
       findings.any? { |f| f.rule_id == "MT002" && f.state_root == "const:MUT_REGISTRY" }.should be_true
       findings.any? { |f| f.state_root.includes?("READ_ONLY_LIST") }.should be_false
     end
+
+    it "does not mark a shadowed callback block_param as escaping an outer local in EscapeAnalyzer" do
+      sp = CIR::Span.new("app.cr", 1, 1)
+      fn = CIR::Function.new(
+        id: "run_cb",
+        owner: "Main",
+        name: "run_cb",
+        params: [] of CIR::Param,
+        return_type: "Nil",
+        effects: [] of CIR::Effect,
+        body: [
+          CIR::Stmt.new(
+            kind: "assign",
+            target: "item",
+            expr: CIR::Expr.new(kind: "call", type_name: "String", name: "new", span: sp),
+            span: sp,
+          ),
+          CIR::Stmt.new(
+            kind: "expr",
+            expr: CIR::Expr.new(
+              kind: "call",
+              type_name: "Nil",
+              name: "connect_listen",
+              block_params: ["item"],
+              inlined_block: [
+                CIR::Stmt.new(
+                  kind: "expr",
+                  expr: CIR::Expr.new(
+                    kind: "call",
+                    type_name: "Nil",
+                    name: "puts",
+                    args: [CIR::Expr.new(kind: "var", type_name: "String", name: "item", span: sp)],
+                    span: sp,
+                  ),
+                  span: sp,
+                ),
+              ],
+              span: sp,
+            ),
+            span: sp,
+          ),
+        ],
+        span: sp,
+      )
+      mod = CIR::Module.new(entrypoint: "app.cr", drift_hash: "0" * 64, types: [] of CIR::TypeDef, functions: [fn])
+      esc = CrystalVerifier::Analysis::EscapeAnalyzer.new(mod).analyze
+      esc.escaped_local?("run_cb", "item").should be_false
+    end
+  end
+
+  describe "A1: mutable constant collection roots" do
+    it "reports MT002 races on mutable top-level and module-scoped Hash/Array constants while ignoring immutable constants" do
+      source = <<-CR
+        CACHE = {} of String => Int32
+        IMMUT = {"a" => 1}
+
+        class Worker
+          def put(k : String, v : Int32)
+            CACHE[k] = v
+          end
+
+          def get(k : String) : Int32?
+            CACHE[k]?
+          end
+
+          def read_immut(k : String) : Int32?
+            IMMUT[k]?
+          end
+        end
+
+        w = Worker.new
+        spawn { w.put("k", 1) }
+        spawn { puts w.get("k") }
+        spawn { puts w.read_immut("a") }
+        CR
+
+      findings = audit_crystal_source(source)
+      findings.any? { |f| f.rule_id == "MT002" && f.state_root.starts_with?("const:") && f.state_root.includes?("CACHE") }.should be_true
+      findings.any? { |f| f.state_root.includes?("IMMUT") }.should be_false
+    end
+  end
+
+  describe "A2: relative Crystal::Path qualification and callback depth cap" do
+    it "resolves relative receiver paths via enclosing namespace prefixes and traverses nested callbacks past depth 2" do
+      sp = CIR::Span.new("app.cr", 1, 1)
+      fn_main = CIR::Function.new(
+        id: "<main>", owner: "", name: "<main>", params: [] of CIR::Param, return_type: "Nil", effects: [] of CIR::Effect, is_main: true,
+        body: [CIR::Stmt.new(kind: "expr", expr: CIR::Expr.new(kind: "call", type_name: "Nil", name: "boot", target: CIR::Expr.new(kind: "const", type_name: "App::Routing", name: "App::Routing", span: sp), span: sp), span: sp)],
+        span: sp,
+      )
+      fn_boot = CIR::Function.new(
+        id: "App::Routing.boot", owner: "App::Routing", name: "boot", params: [] of CIR::Param, return_type: "Nil", effects: [] of CIR::Effect,
+        body: [CIR::Stmt.new(kind: "expr", expr: CIR::Expr.new(kind: "call", type_name: "Nil", name: "step1", target: CIR::Expr.new(kind: "const", type_name: "Unknown", name: "Routes::Target", span: sp), span: sp), span: sp)],
+        span: sp,
+      )
+      fn_s1 = CIR::Function.new(
+        id: "App::Routes::Target.step1", owner: "App::Routes::Target", name: "step1", params: [] of CIR::Param, return_type: "Nil", effects: [] of CIR::Effect,
+        body: [CIR::Stmt.new(kind: "expr", expr: CIR::Expr.new(kind: "call", type_name: "Nil", name: "step2", span: sp), span: sp)],
+        span: sp,
+      )
+      fn_s2 = CIR::Function.new(
+        id: "App::Routes::Target.step2", owner: "App::Routes::Target", name: "step2", params: [] of CIR::Param, return_type: "Nil", effects: [] of CIR::Effect,
+        body: [CIR::Stmt.new(kind: "expr", expr: CIR::Expr.new(kind: "call", type_name: "Nil", name: "step3", span: sp), span: sp)],
+        span: sp,
+      )
+      fn_s3 = CIR::Function.new(
+        id: "App::Routes::Target.step3", owner: "App::Routes::Target", name: "step3", params: [] of CIR::Param, return_type: "Nil", effects: [] of CIR::Effect,
+        body: [
+          CIR::Stmt.new(
+            kind: "expr",
+            expr: CIR::Expr.new(
+              kind: "call",
+              type_name: "Nil",
+              name: "on_terminate",
+              target: CIR::Expr.new(kind: "const", type_name: "Process", name: "Process", span: sp),
+              inlined_block: [
+                CIR::Stmt.new(kind: "expr", expr: CIR::Expr.new(kind: "call", type_name: "Nil", name: "handler", target: CIR::Expr.new(kind: "const", type_name: "App::Routes::Target", name: "App::Routes::Target", span: sp), span: sp), span: sp),
+              ],
+              span: sp,
+            ),
+            span: sp,
+          ),
+        ],
+        span: sp,
+      )
+      fn_handler = CIR::Function.new(
+        id: "App::Routes::Target.handler", owner: "App::Routes::Target", name: "handler", params: [] of CIR::Param, return_type: "Nil", effects: [] of CIR::Effect,
+        body: [] of CIR::Stmt, span: sp,
+      )
+      mod = CIR::Module.new(
+        entrypoint: "app.cr",
+        drift_hash: "0" * 64,
+        types: [] of CIR::TypeDef,
+        functions: [fn_main, fn_boot, fn_s1, fn_s2, fn_s3, fn_handler],
+      )
+      ec = CrystalVerifier::Analysis::ExecutionContextAnalyzer.new(mod).analyze
+      ec.live_fns.includes?("App::Routes::Target.step1").should be_true
+      ec.concurrent_reachable_fns.includes?("App::Routes::Target.handler").should be_true
+    end
+  end
+
+  describe "A8/FP1: callback block_params exclusion and captured outer mutable collection tracking" do
+    it "excludes callback block parameters from shared state roots and flags captured outer mutable collections" do
+      source = <<-CR
+        class Listener
+          def self.on_message(&block : Array(String) -> Nil)
+            block.call([] of String)
+          end
+        end
+
+        def run_listener
+          clients = [] of String
+          Listener.on_message do |event_items|
+            event_items << "local"
+            clients.each { |c| puts c }
+          end
+          clients << "conn1"
+        end
+
+        run_listener
+        CR
+
+      findings = audit_crystal_source(source)
+      findings.any? { |f| f.state_root.includes?("event_items") }.should be_false
+      findings.any? { |f| f.rule_id == "MT002" && f.state_root.ends_with?(":clients") }.should be_true
+    end
   end
 end

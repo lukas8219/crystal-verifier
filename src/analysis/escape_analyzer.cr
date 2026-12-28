@@ -437,7 +437,7 @@ module CrystalVerifier::Analysis
       "ws", "get", "post", "put", "delete", "patch", "options", "head",
       "add_route", "before_all", "after_all", "before_get", "before_post",
       "on_message", "on_close", "on_ping", "on_pong", "on_binary", "trap",
-      "on_terminate",
+      "on_terminate", "connect_listen",
     }
 
     FRESH_FACTORY_METHODS = Set{
@@ -485,7 +485,9 @@ module CrystalVerifier::Analysis
         end
         if block = expr.inlined_block
           enclosing = in_callback ? (outer_locals | spawn_locals) : outer_locals
-          scan_stmts_for_roots(fn, block, var_types, in_spawn: true, spawn_locals: Set(String).new, in_callback: true, outer_locals: enclosing)
+          cb_locals = Set(String).new
+          expr.block_params.try &.each { |bp| cb_locals << bp }
+          scan_stmts_for_roots(fn, block, var_types, in_spawn: true, spawn_locals: cb_locals, in_callback: true, outer_locals: enclosing)
         end
         if target = expr.target
           scan_expr_for_roots(fn, target, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals, in_callback: in_callback, outer_locals: outer_locals)
@@ -525,7 +527,12 @@ module CrystalVerifier::Analysis
         scan_expr_for_roots(fn, arg, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals, in_callback: in_callback, outer_locals: outer_locals)
       end
       if block = expr.inlined_block
-        scan_stmts_for_roots(fn, block, var_types, in_spawn: in_spawn, spawn_locals: spawn_locals, in_callback: in_callback, outer_locals: outer_locals)
+        blk_locals = if in_spawn && (bps = expr.block_params) && !bps.empty?
+                       spawn_locals | bps.to_set
+                     else
+                       spawn_locals
+                     end
+        scan_stmts_for_roots(fn, block, var_types, in_spawn: in_spawn, spawn_locals: blk_locals, in_callback: in_callback, outer_locals: outer_locals)
       end
     end
 

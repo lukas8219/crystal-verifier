@@ -158,6 +158,8 @@ module CIR
     property target : Expr?
     property args : Array(Expr)
     property inlined_block : Array(Stmt)?
+    @[JSON::Field(emit_null: false)]
+    property block_params : Array(String)?
     property span : Span
 
     def initialize(
@@ -170,6 +172,7 @@ module CIR
       @target : Expr? = nil,
       @args : Array(Expr) = [] of Expr,
       @inlined_block : Array(Stmt)? = nil,
+      @block_params : Array(String)? = nil,
     )
     end
   end
