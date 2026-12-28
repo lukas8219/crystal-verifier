@@ -338,6 +338,471 @@ describe CrystalVerifier::Analysis::BugHunter do
     cast_finding.suggested_fix.should contain(">= 0")
   end
 
+  it "BUG003: honors IO.copy non-negativity for equal/wider unsigned casts while flagging narrowing" do
+    source = <<-CR
+      def copy_to_u64(src : IO, dst : IO) : UInt64
+        IO.copy(src, dst).to_u64
+      end
+
+      def copy_local_to_u64(src : IO, dst : IO) : UInt64
+        bytes = IO.copy(src, dst)
+        bytes.to_u64
+      end
+
+      def copy_to_u32_narrow(src : IO, dst : IO) : UInt32
+        IO.copy(src, dst).to_u32
+      end
+
+      a = IO::Memory.new("hello")
+      b = IO::Memory.new
+      puts copy_to_u64(a, b)
+      a.rewind
+      puts copy_local_to_u64(a, b)
+      a.rewind
+      puts copy_to_u32_narrow(a, b)
+      CR
+
+    findings = hunt_source(source)
+    bugs = findings.select { |f| f.rule_id == "BUG003" }
+    bugs.any? { |f| f.method == "copy_to_u64" }.should be_false
+    bugs.any? { |f| f.method == "copy_local_to_u64" }.should be_false
+    bugs.any? { |f| f.method == "copy_to_u32_narrow" }.should be_true
+  end
+
+  it "BUG003: flags unguarded Float32/Float64 to integer casts and stays quiet when finite and range-checked" do
+    source = <<-CR
+      def bad_f64_to_i(x : Float64) : Int32
+        x.to_i
+      end
+
+      def bad_f32_to_u64(x : Float32) : UInt64
+        x.to_u64
+      end
+
+      def bad_span_cast(span : Time::Span) : UInt64
+        if span && !span.negative?
+          span.total_milliseconds.to_u64
+        else
+          0_u64
+        end
+      end
+
+      def bad_finite_only(x : Float64) : Int32
+        return 0 unless x.finite?
+        x.to_i32
+      end
+
+      def bad_no_nan_guard(x : Float64) : UInt64
+        return 0_u64 if x < 0 || x > 100
+        x.to_u64
+      end
+
+      def safe_float_lit : Int32
+        1.5.to_i
+      end
+
+      def safe_range_and_if(x : Float64) : UInt64
+        if x >= 0 && x <= 100
+          x.to_u64
+        else
+          0_u64
+        end
+      end
+
+      def safe_finite_and_bounds(x : Float64) : Int32
+        return 0 if !x.finite? || x < 0 || x > 1000
+        x.to_i32
+      end
+
+      puts bad_f64_to_i(3.5)
+      puts bad_f32_to_u64(3.5_f32)
+      puts bad_span_cast(1.second)
+      puts bad_finite_only(3.5)
+      puts bad_no_nan_guard(3.5)
+      puts safe_float_lit
+      puts safe_range_and_if(3.5)
+      puts safe_finite_and_bounds(3.5)
+      CR
+
+    findings = hunt_source(source)
+    bugs = findings.select { |f| f.rule_id == "BUG003" }
+    bugs.any? { |f| f.method == "bad_f64_to_i" }.should be_true
+    bugs.any? { |f| f.method == "bad_f32_to_u64" }.should be_true
+    bugs.any? { |f| f.method == "bad_span_cast" }.should be_true
+    bugs.any? { |f| f.method == "bad_finite_only" }.should be_true
+    bugs.any? { |f| f.method == "bad_no_nan_guard" }.should be_true
+    bugs.any? { |f| f.method == "safe_float_lit" }.should be_false
+    bugs.any? { |f| f.method == "safe_range_and_if" }.should be_false
+    bugs.any? { |f| f.method == "safe_finite_and_bounds" }.should be_false
+  end
+
+  it "BUG014: flags File.exists?/File.file? followed by File.delete/File.unlink TOCTOU and allows File.delete?" do
+    source = <<-CR
+      class TempEntry
+        def initialize(@path : String)
+        end
+
+        def bad_exists_delete
+          ::File.delete(@path) if ::File.exists?(@path)
+        end
+      end
+
+      def bad_file_delete(p : String)
+        File.delete(p) if File.file?(p)
+      end
+
+      def bad_guard_delete(p : String)
+        return unless File.exists?(p)
+        File.delete(p)
+      end
+
+      def bad_short_circuit(p : String)
+        File.exists?(p) && File.delete(p)
+      end
+
+      def safe_atomic_delete(p : String)
+        File.delete?(p)
+      end
+
+      def safe_different_paths(a : String, b : String)
+        File.delete(b) if File.exists?(a)
+      end
+
+      def safe_unchecked_delete(p : String)
+        File.delete(p)
+      end
+
+      def safe_reassigned_path(p : String, q : String)
+        return unless File.exists?(p)
+        p = q
+        File.delete(p)
+      end
+
+      e = TempEntry.new("/tmp/x")
+      e.bad_exists_delete
+      bad_file_delete("/tmp/x")
+      bad_guard_delete("/tmp/x")
+      bad_short_circuit("/tmp/x")
+      safe_atomic_delete("/tmp/x")
+      safe_different_paths("/tmp/a", "/tmp/b")
+      safe_unchecked_delete("/tmp/x")
+      safe_reassigned_path("/tmp/a", "/tmp/b")
+      CR
+
+    findings = hunt_source(source)
+    bugs = findings.select { |f| f.rule_id == "BUG014" }
+    bugs.any? { |f| f.method == "bad_exists_delete" }.should be_true
+    bugs.any? { |f| f.method == "bad_file_delete" }.should be_true
+    bugs.any? { |f| f.method == "bad_guard_delete" }.should be_true
+    bugs.any? { |f| f.method == "bad_short_circuit" }.should be_true
+    bugs.any? { |f| f.method == "safe_atomic_delete" }.should be_false
+    bugs.any? { |f| f.method == "safe_different_paths" }.should be_false
+    bugs.any? { |f| f.method == "safe_unchecked_delete" }.should be_false
+    bugs.any? { |f| f.method == "safe_reassigned_path" }.should be_false
+  end
+
+  it "BUG006: flags unanchored ^/$ regexes and unanchored host regexes in guards while skipping /m and \\A...\\z" do
+    source = <<-CR
+      def bad_line_anchors(token : String) : Bool
+        token.matches?(/^[a-z0-9-]+$/)
+      end
+
+      def good_string_anchors(token : String) : Bool
+        token.matches?(/\\A[a-z0-9-]+\\z/)
+      end
+
+      def good_multiline(body : String) : Bool
+        body.matches?(/^header:/m)
+      end
+
+      def good_char_class_caret(s : String) : Bool
+        s.matches?(/\\A[^\\/]+\\z/)
+      end
+
+      def bad_start_before_to_i(raw : String) : Int32
+        if raw.match(/^\\d{4}/)
+          return raw.to_i
+        end
+        0
+      end
+
+      def bad_host_regex(host : String) : Bool
+        if host.matches?(/example\\.org/)
+          return true
+        end
+        false
+      end
+
+      def good_host_regex(host : String) : Bool
+        if host.matches?(/\\Aexample\\.org\\z/)
+          return true
+        end
+        false
+      end
+
+      def bad_guard_if(code : String) : Bool
+        return false unless code =~ /^\\w+$/
+        true
+      end
+
+      def good_non_guard_replace(s : String) : String
+        s.gsub(/^prefix/, "")
+      end
+
+      puts bad_line_anchors("abc")
+      puts good_string_anchors("abc")
+      puts good_multiline("header: ok")
+      puts good_char_class_caret("abc")
+      puts bad_start_before_to_i("2026-01")
+      puts bad_host_regex("example.org")
+      puts good_host_regex("example.org")
+      puts bad_guard_if("abc")
+      puts good_non_guard_replace("prefix_x")
+      CR
+
+    findings = hunt_source(source)
+    bugs = findings.select { |f| f.rule_id == "BUG006" }
+    bugs.any? { |f| f.method == "bad_start_before_to_i" }.should be_true
+    bugs.any? { |f| f.method == "bad_host_regex" }.should be_true
+    bugs.any? { |f| f.method == "bad_guard_if" }.should be_true
+    bugs.any? { |f| f.method == "good_string_anchors" }.should be_false
+    bugs.any? { |f| f.method == "good_multiline" }.should be_false
+    bugs.any? { |f| f.method == "good_char_class_caret" }.should be_false
+    bugs.any? { |f| f.method == "good_host_regex" }.should be_false
+    bugs.any? { |f| f.method == "good_non_guard_replace" }.should be_false
+  end
+
+  it "BUG007: flags host ends_with? without leading dot while skipping leading dot or equality-guarded checks" do
+    source = <<-CR
+      require "uri"
+
+      def bad_suffix(uri : URI) : Bool
+        h = uri.host
+        return false unless h
+        h.ends_with?("example.org")
+      end
+
+      def bad_try_suffix(uri : URI) : Bool
+        uri.host.try(&.ends_with?("example.net")) || false
+      end
+
+      def good_dot_suffix(uri : URI) : Bool
+        h = uri.host
+        return false unless h
+        h == "example.org" || h.ends_with?(".example.org")
+      end
+
+      def good_eq_guarded(host : String) : Bool
+        host == "example.org" || host.ends_with?("example.org")
+      end
+
+      def good_non_host_suffix(filename : String) : Bool
+        filename.ends_with?("archive.tar")
+      end
+
+      u = URI.parse("https://example.org")
+      puts bad_suffix(u)
+      puts bad_try_suffix(u)
+      puts good_dot_suffix(u)
+      puts good_eq_guarded("example.org")
+      puts good_non_host_suffix("a.tar")
+      CR
+
+    findings = hunt_source(source)
+    bugs = findings.select { |f| f.rule_id == "BUG007" }
+    bugs.any? { |f| f.method == "bad_suffix" }.should be_true
+    bugs.any? { |f| f.method == "bad_try_suffix" }.should be_true
+    bugs.any? { |f| f.method == "good_dot_suffix" }.should be_false
+    bugs.any? { |f| f.method == "good_eq_guarded" }.should be_false
+    bugs.any? { |f| f.method == "good_non_host_suffix" }.should be_false
+  end
+
+  it "BUG008: flags hash/== field mismatch and non-numeric == 0 while ignoring consistent types and enums" do
+    source = <<-CR
+      require "xml"
+
+      struct BadKey
+        property a : String
+        property b : String
+
+        def initialize(@a : String, @b : String)
+        end
+
+        def_hash @a, @b
+
+        def ==(other : self) : Bool
+          @a == other.@a
+        end
+      end
+
+      struct GoodKey
+        property a : String
+        property b : String
+
+        def initialize(@a : String, @b : String)
+        end
+
+        def_hash @a, @b
+
+        def ==(other : self) : Bool
+          @a == other.@a && @b == other.@b
+        end
+      end
+
+      enum Mode
+        Fast = 0
+        Slow = 1
+      end
+
+      struct CustomNum
+        def initialize(@v : Int32)
+        end
+
+        def ==(n : Int32) : Bool
+          @v == n
+        end
+      end
+
+      def bad_nodeset_zero(ns : XML::NodeSet) : Bool
+        ns == 0
+      end
+
+      def good_nodeset_empty(ns : XML::NodeSet) : Bool
+        ns.size == 0
+      end
+
+      def good_enum_zero(m : Mode) : Bool
+        m == 0
+      end
+
+      def good_custom_eq(c : CustomNum) : Bool
+        c == 0
+      end
+
+      bk = BadKey.new("a", "b")
+      gk = GoodKey.new("a", "b")
+      doc = XML.parse("<r/>")
+      puts bk == bk
+      puts gk == gk
+      puts bad_nodeset_zero(doc.xpath_nodes("/r"))
+      puts good_nodeset_empty(doc.xpath_nodes("/r"))
+      puts good_enum_zero(Mode::Fast)
+      puts good_custom_eq(CustomNum.new(0))
+      CR
+
+    findings = hunt_source(source)
+    hash_bugs = findings.select { |f| f.rule_id == "BUG008" && f.category == "HASH_EQ_MISMATCH" }
+    eq_bugs = findings.select { |f| f.rule_id == "BUG008" && f.category == "NON_NUMERIC_ZERO_EQ" }
+    hash_bugs.any? { |f| f.state_root == "BadKey#hash/==" }.should be_true
+    hash_bugs.any? { |f| f.state_root == "GoodKey#hash/==" }.should be_false
+    eq_bugs.any? { |f| f.method == "bad_nodeset_zero" }.should be_true
+    eq_bugs.any? { |f| f.method == "good_nodeset_empty" }.should be_false
+    eq_bugs.any? { |f| f.method == "good_enum_zero" }.should be_false
+    eq_bugs.any? { |f| f.method == "good_custom_eq" }.should be_false
+  end
+
+  it "BUG009: flags empty bare/Exception rescues while ignoring narrow typed rescues and non-empty handlers" do
+    source = <<-CR
+      def bad_bare_rescue
+        begin
+          puts "work"
+        rescue
+        end
+      end
+
+      def bad_exception_rescue
+        begin
+          puts "work"
+        rescue ex : Exception
+        end
+      end
+
+      def good_narrow_rescue
+        begin
+          puts "work"
+        rescue KeyError
+        end
+      end
+
+      def good_handled_rescue
+        begin
+          puts "work"
+        rescue ex
+          puts ex.message
+        end
+      end
+
+      bad_bare_rescue
+      bad_exception_rescue
+      good_narrow_rescue
+      good_handled_rescue
+      CR
+
+    findings = hunt_source(source)
+    bugs = findings.select { |f| f.rule_id == "BUG009" }
+    bugs.any? { |f| f.method == "bad_bare_rescue" }.should be_true
+    bugs.any? { |f| f.method == "bad_exception_rescue" }.should be_true
+    bugs.any? { |f| f.method == "good_narrow_rescue" }.should be_false
+    bugs.any? { |f| f.method == "good_handled_rescue" }.should be_false
+  end
+
+  it "FP5: suppresses provably in-range BUG003 casts (rand, literal size, bitmask, shift, dominating bytesize > 255)" do
+    source = <<-CR
+      require "random/secure"
+
+      def safe_rand_range : UInt64
+        x = Random::Secure.rand(0_i64..Int64::MAX)
+        x.to_u64
+      end
+
+      def safe_rand_int : UInt8
+        x = rand(256)
+        x.to_u8
+      end
+
+      def safe_bitmask(v : UInt16) : UInt8
+        (v & 0xFF_u16).to_u8
+      end
+
+      def safe_bitshift(v : UInt16) : UInt8
+        (v >> 8).to_u8
+      end
+
+      def safe_bytesize_guard(user : String, pass : String) : Tuple(UInt8, UInt8)
+        raise "too long" if user.bytesize > 255 || pass.bytesize > 255
+        {user.bytesize.to_u8, pass.bytesize.to_u8}
+      end
+
+      def safe_literal_size(flag : Bool) : UInt8
+        methods = flag ? Bytes[0x00_u8, 0x02_u8] : Bytes[0x00_u8]
+        methods.size.to_u8
+      end
+
+      def still_unsafe_partial_guard(version : Int32) : UInt8
+        raise "invalid" if version > 4 || version == 0
+        version.to_u8
+      end
+
+      puts safe_rand_range
+      puts safe_rand_int
+      puts safe_bitmask(0x1234_u16)
+      puts safe_bitshift(0x1234_u16)
+      puts safe_bytesize_guard("a", "b")
+      puts safe_literal_size(true)
+      puts still_unsafe_partial_guard(3)
+      CR
+
+    findings = hunt_source(source)
+    bugs = findings.select { |f| f.rule_id == "BUG003" }
+    bugs.any? { |f| f.method == "safe_rand_range" }.should be_false
+    bugs.any? { |f| f.method == "safe_rand_int" }.should be_false
+    bugs.any? { |f| f.method == "safe_bitmask" }.should be_false
+    bugs.any? { |f| f.method == "safe_bitshift" }.should be_false
+    bugs.any? { |f| f.method == "safe_bytesize_guard" }.should be_false
+    bugs.any? { |f| f.method == "safe_literal_size" }.should be_false
+    bugs.any? { |f| f.method == "still_unsafe_partial_guard" }.should be_true
+  end
+
   it "BUG004: flags direct File.write and transitive blocking/IO calls under lock while ignoring spawn, Log, and IO::Memory" do
     source = <<-CR
       require "sync/mutex"
@@ -621,6 +1086,87 @@ describe CrystalVerifier::Analysis::BugHunter do
         enabled_rules: Set{"BUG010", "BUG013"},
       ).hunt
       only_10_13.map(&.rule_id).to_set.should eq(Set{"BUG010", "BUG013"})
+    ensure
+      FileUtils.rm_rf(dir)
+    end
+  end
+
+  it "coexists across BUG006-BUG009 and BUG014 with unified BUG003 guards" do
+    source = <<-CR
+      require "uri"
+      require "xml"
+      require "random/secure"
+
+      def fail_now(msg : String) : NoReturn
+        raise msg
+      end
+
+      struct MismatchedKey
+        def initialize(@a : String, @b : String)
+        end
+
+        def_hash @a, @b
+
+        def ==(other : self) : Bool
+          @a == other.@a
+        end
+      end
+
+      def combined_checks(token : String, uri : URI, ns : XML::NodeSet, path : String, src : IO, dst : IO, x : Int32, f : Float64, v : Int32)
+        if token.matches?(/^[a-z]+$/)
+          puts "regex"
+        end
+        if h = uri.host
+          puts h.ends_with?("example.org")
+        end
+        puts ns == 0
+        begin
+          puts "op"
+        rescue
+        end
+        File.delete(path) if File.exists?(path)
+        _ = IO.copy(src, dst).to_u64
+        _ = x.clamp(0, UInt16::MAX).to_u16
+        unless 0 <= x <= UInt16::MAX
+          fail_now("range")
+        end
+        _ = x.to_u16
+        _ = Random::Secure.rand(0_i64..Int64::MAX).to_u64
+        _ = f.to_i32
+        raise "bad" if v > 4 || v == 0
+        _ = v.to_u8
+      end
+
+      mk = MismatchedKey.new("a", "b")
+      puts mk == mk
+      doc = XML.parse("<r/>")
+      combined_checks("abc", URI.parse("https://example.org"), doc.xpath_nodes("/r"), "/tmp/p", IO::Memory.new, IO::Memory.new, 1, 1.5, 2)
+      CR
+
+    dir = File.tempname("cv_bh_coexist_")
+    FileUtils.mkdir_p(dir)
+    path = File.join(dir, "app.cr")
+    File.write(path, source)
+    begin
+      analysis = CrystalVerifier::Frontend.analyze_closed_world(path)
+      mod = CrystalVerifier::Frontend::CirDumper.new(analysis).dump
+      findings = CrystalVerifier::Analysis::BugHunter.new(mod, repo: "bh_spec", commit: "0", root_dir: dir, library_mode: true).hunt
+      rules = findings.map(&.rule_id).to_set
+      rules.should contain("BUG006")
+      rules.should contain("BUG007")
+      rules.should contain("BUG008")
+      rules.should contain("BUG009")
+      rules.should contain("BUG014")
+      bug3 = findings.select { |f| f.rule_id == "BUG003" }
+      bug3.any? { |f| f.message.includes?("float-to-integer") }.should be_true
+      bug3.any? { |f| f.message.includes?("`v`") || f.state_root.ends_with?(":v") }.should be_true
+      bug3.any? { |f| f.state_root.ends_with?(":x") }.should be_false
+
+      only_06 = CrystalVerifier::Analysis::BugHunter.new(mod, repo: "bh_spec", commit: "0", root_dir: dir, library_mode: true, enabled_rules: Set{"BUG006"}).hunt
+      only_06.map(&.rule_id).to_set.should eq(Set{"BUG006"})
+
+      only_14 = CrystalVerifier::Analysis::BugHunter.new(mod, repo: "bh_spec", commit: "0", root_dir: dir, library_mode: true, enabled_rules: Set{"BUG014"}).hunt
+      only_14.map(&.rule_id).to_set.should eq(Set{"BUG014"})
     ensure
       FileUtils.rm_rf(dir)
     end

@@ -623,7 +623,7 @@ module CrystalVerifier::CLI
     ).audit
     mon_diags = CrystalVerifier::Analysis::MonitorAnalyzer.audit(mod, manifest: manifest)
     lock_diags = CrystalVerifier::Analysis::LockGraph.analyze(mod)
-    sg_diags = CrystalVerifier::Frontend::SubsetGate.check(mod)
+    sg_diags = CrystalVerifier::Frontend::SubsetGate.check(mod, escaping_only: true)
     proto_diags = CrystalVerifier::Analysis::UnusedResultAnalyzer.new(mod).audit
 
     all_diags = (mod.diagnostics + mt_diags + mon_diags + lock_diags + sg_diags + proto_diags)
@@ -1664,7 +1664,7 @@ module CrystalVerifier::CLI
     return 4 if f.rule_id == "MT005"
     return 5 if f.verification_status == "PROVEN_BUG" && f.rule_id == "MT001" && !f.state_root.includes?("@_stats_")
     return 6 if f.verification_status == "PROVEN_BUG" && f.tool == "auto-verify" && f.bug_class == "LEAN_COUNTEREXAMPLE" && HIGH_SIGNAL_VC_RULES.includes?(f.rule_id)
-    return 7 if f.rule_id.in?("BUG001", "BUG003", "BUG005", "BUG010", "BUG013")
+    return 7 if f.rule_id.in?("BUG001", "BUG003", "BUG005", "BUG006", "BUG007", "BUG008", "BUG009", "BUG010", "BUG013", "BUG014")
     return 8 if f.rule_id.in?("BUG002", "BUG011", "BUG012")
     return 9 if f.verification_status == "PROVEN_BUG" && f.tool == "auto-verify" && f.bug_class == "LEAN_COUNTEREXAMPLE"
     return 10 if f.rule_id == "MT001" && f.state_root.includes?("@_stats_")

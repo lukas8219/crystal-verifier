@@ -480,6 +480,7 @@ module CrystalVerifier::Analysis
         end
 
         var_types, local_vars = collect_fn_var_types_and_locals(fn)
+        captured_collections = collect_captured_collections(fn, var_types)
         init_locks = (inherited[fn.id]?.try(&.to_a) || [] of String).map { |l| LockHold.new(l, "exclusive") }
         base_ctxs = if is_main
                       Set{default_ctx}
@@ -525,6 +526,7 @@ module CrystalVerifier::Analysis
               pre_yield: pre_yield,
               seen_yield: seen_yield_in_fn,
               reported_mt005: reported_mt005,
+              captured_collections: captured_collections,
             )
           end
         else
@@ -548,6 +550,7 @@ module CrystalVerifier::Analysis
               pre_yield: pre_yield,
               seen_yield: seen_yield_in_fn,
               reported_mt005: reported_mt005,
+              captured_collections: captured_collections,
             )
           end
         end
@@ -574,6 +577,7 @@ module CrystalVerifier::Analysis
       seen_yield : Bool,
       reported_mt005 : Set(String),
       callback_locals : Set(String)? = nil,
+      captured_collections : Set(String) = Set(String).new,
     ) : Bool
       case stmt.kind
       when "sync"
@@ -583,7 +587,7 @@ module CrystalVerifier::Analysis
         next_locks = active_locks + [LockHold.new(norm_lock, mode)]
         local_seen = seen_yield
         stmt.body.each do |s|
-          local_seen = walk_stmt(fn, s, var_types, local_vars, next_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, local_seen, reported_mt005, callback_locals)
+          local_seen = walk_stmt(fn, s, var_types, local_vars, next_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, local_seen, reported_mt005, callback_locals, captured_collections)
         end
         return local_seen
       when "spawn"
@@ -592,12 +596,12 @@ module CrystalVerifier::Analysis
         spawn_pre = {} of String => Array(YieldAccessRecord)
         spawn_seen = false
         stmt.body.each do |s|
-          spawn_seen = walk_stmt(fn, s, var_types, local_vars, ([] of LockHold), BootPhase::ConcurrentSteadyState, spawn_ctxs, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, spawn_pre, spawn_seen, reported_mt005, callback_locals)
+          spawn_seen = walk_stmt(fn, s, var_types, local_vars, ([] of LockHold), BootPhase::ConcurrentSteadyState, spawn_ctxs, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, spawn_pre, spawn_seen, reported_mt005, callback_locals, captured_collections)
         end
         return seen_yield
       when "yield"
         if expr = stmt.expr
-          seen_yield = walk_expr(fn, expr, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
+          seen_yield = walk_expr(fn, expr, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals, captured_collections)
         end
         return seen_yield
       when "if"
@@ -624,7 +628,7 @@ module CrystalVerifier::Analysis
           end
         end
         if expr = stmt.expr
-          seen_yield = walk_expr(fn, expr, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
+          seen_yield = walk_expr(fn, expr, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals, captured_collections)
         end
         return seen_yield
       when "expr"
@@ -644,20 +648,20 @@ module CrystalVerifier::Analysis
       end
 
       if cond = stmt.cond
-        seen_yield = walk_expr(fn, cond, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
+        seen_yield = walk_expr(fn, cond, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals, captured_collections)
       end
       if expr = stmt.expr
-        seen_yield = walk_expr(fn, expr, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
+        seen_yield = walk_expr(fn, expr, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals, captured_collections)
       end
       loop_flag = in_multi_iter || stmt.kind == "while"
       stmt.body.each do |s|
-        seen_yield = walk_stmt(fn, s, var_types, local_vars, active_locks, phase, contexts, loop_flag, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
+        seen_yield = walk_stmt(fn, s, var_types, local_vars, active_locks, phase, contexts, loop_flag, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals, captured_collections)
       end
       stmt.else_body.each do |s|
-        seen_yield = walk_stmt(fn, s, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
+        seen_yield = walk_stmt(fn, s, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals, captured_collections)
       end
       stmt.ensure_body.each do |s|
-        seen_yield = walk_stmt(fn, s, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
+        seen_yield = walk_stmt(fn, s, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals, captured_collections)
       end
       seen_yield
     end
@@ -682,6 +686,7 @@ module CrystalVerifier::Analysis
       seen_yield : Bool,
       reported_mt005 : Set(String),
       callback_locals : Set(String)? = nil,
+      captured_collections : Set(String) = Set(String).new,
     ) : Bool
       # Detect `@cache ||= rhs` / `@@cache ||= rhs` lowered as BoolOr(ivar/cvar, block([assign ivar/cvar, ...])).
       if lazy_or = detect_or_lazy_memo(fn, expr, var_types)
@@ -694,18 +699,19 @@ module CrystalVerifier::Analysis
 
       if expr.kind == "call" && ExecutionContextAnalyzer::CONCURRENT_CALLBACK_METHODS.includes?(expr.name || "")
         if target = expr.target
-          seen_yield = walk_expr(fn, target, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
+          seen_yield = walk_expr(fn, target, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals, captured_collections)
         end
         expr.args.each do |arg|
-          seen_yield = walk_expr(fn, arg, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
+          seen_yield = walk_expr(fn, arg, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals, captured_collections)
         end
         if blk = expr.inlined_block
           cb_locals = callback_locals ? callback_locals.dup : Set(String).new
+          expr.block_params.try &.each { |bp| cb_locals << bp }
           cb_ctxs = Set{default_ctx}
           cb_pre = {} of String => Array(YieldAccessRecord)
           cb_seen = false
           blk.each do |s|
-            cb_seen = walk_stmt(fn, s, var_types, local_vars, ([] of LockHold), BootPhase::ConcurrentSteadyState, cb_ctxs, true, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, cb_pre, cb_seen, reported_mt005, cb_locals)
+            cb_seen = walk_stmt(fn, s, var_types, local_vars, ([] of LockHold), BootPhase::ConcurrentSteadyState, cb_ctxs, true, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, cb_pre, cb_seen, reported_mt005, cb_locals, captured_collections)
           end
         end
         return seen_yield
@@ -715,26 +721,26 @@ module CrystalVerifier::Analysis
         spawn_ctx = infer_expr_spawn_ctx(expr, contexts, default_ctx)
         spawn_ctxs = Set{spawn_ctx}
         if target = expr.target
-          walk_expr(fn, target, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
+          walk_expr(fn, target, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals, captured_collections)
         end
         if blk = expr.inlined_block
           inner = (blk.size == 1 && blk.first.kind == "spawn") ? blk.first.body : blk
           spawn_pre = {} of String => Array(YieldAccessRecord)
           spawn_seen = false
           inner.each do |s|
-            spawn_seen = walk_stmt(fn, s, var_types, local_vars, ([] of LockHold), BootPhase::ConcurrentSteadyState, spawn_ctxs, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, spawn_pre, spawn_seen, reported_mt005, callback_locals)
+            spawn_seen = walk_stmt(fn, s, var_types, local_vars, ([] of LockHold), BootPhase::ConcurrentSteadyState, spawn_ctxs, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, spawn_pre, spawn_seen, reported_mt005, callback_locals, captured_collections)
           end
         end
         return seen_yield
       end
 
       if expr.kind == "call" && (blk = expr.inlined_block) && blk.size == 1 && blk.first.kind == "spawn"
-        walk_stmt(fn, blk.first, var_types, local_vars, ([] of LockHold), BootPhase::ConcurrentSteadyState, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, {} of String => Array(YieldAccessRecord), false, reported_mt005, callback_locals)
+        walk_stmt(fn, blk.first, var_types, local_vars, ([] of LockHold), BootPhase::ConcurrentSteadyState, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, {} of String => Array(YieldAccessRecord), false, reported_mt005, callback_locals, captured_collections)
         return seen_yield
       end
 
       if expr.kind == "call" && (blk = expr.inlined_block) && blk.size == 1 && blk.first.kind == "sync"
-        return walk_stmt(fn, blk.first, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
+        return walk_stmt(fn, blk.first, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals, captured_collections)
       end
 
       if expr.kind == "ivar" || expr.kind == "cvar" || expr.kind == "global"
@@ -746,16 +752,33 @@ module CrystalVerifier::Analysis
         return seen_yield
       end
 
+      if expr.kind == "const"
+        if name = expr.name
+          tname = resolve_expr_type(expr, var_types)
+          base = EscapeAnalyzer.base_type_name(tname)
+          if !tname.ends_with?(".class") && UNSAFE_COLLECTIONS.includes?(base)
+            root_key, field_t = canonical_var_root(fn.owner, "const:#{name}", var_types)
+            field_t = tname if field_t.empty? || field_t == "Unknown"
+            record_access(root_key, field_t, is_write: false, is_lazy_memo: false, rhs_can_yield: false, is_simple_scalar: false, is_collection_op: false, is_string_cache: false, is_ssl_read: false, is_ssl_write: false, locks: active_locks, phase: phase, contexts: contexts, fn: fn, span: expr.span, in_multi_iter: in_multi_iter, escape: escape, mhp: mhp, imm: imm, conf: conf)
+            check_cooperative_yield_access(fn, root_key, field_t, is_write: false, span: expr.span, locks: active_locks, phase: phase, contexts: contexts, pre_yield: pre_yield, seen_yield: seen_yield, reported_mt005: reported_mt005, exec_ctx: exec_ctx, escape: escape, mhp: mhp, conf: conf)
+          end
+        end
+        return seen_yield
+      end
+
       if expr.kind == "call" || (expr.kind == "prim" && expr.op == CIR::PrimOp::CrystalShl)
         mname = expr.name || ""
         recv = expr.target || (expr.kind == "prim" ? expr.args.first? : nil)
         if recv
           resolved = resolve_root_for_receiver(fn, recv, var_types, exec_ctx)
-          if !resolved && (cb_locals = callback_locals) && recv.kind == "var" && (vname = recv.name) && !cb_locals.includes?(vname) && !vname.starts_with?('%')
-            vt = resolve_expr_type(recv, var_types)
-            base_vt = EscapeAnalyzer.base_type_name(vt)
-            if UNSAFE_COLLECTIONS.includes?(base_vt)
-              resolved = {"#{fn.id}:#{vname}", vt}
+          if !resolved && recv.kind == "var" && (vname = recv.name) && !vname.starts_with?('%')
+            is_shadowed = callback_locals.try(&.includes?(vname)) || false
+            if !is_shadowed && (!callback_locals.nil? || captured_collections.includes?(vname))
+              vt = resolve_expr_type(recv, var_types)
+              base_vt = EscapeAnalyzer.base_type_name(vt)
+              if UNSAFE_COLLECTIONS.includes?(base_vt)
+                resolved = {"#{fn.id}:#{vname}", vt}
+              end
             end
           end
           if resolved
@@ -777,21 +800,28 @@ module CrystalVerifier::Analysis
               record_access(root_key, field_t, is_write: is_ssl_w, is_lazy_memo: false, rhs_can_yield: false, is_simple_scalar: false, is_collection_op: false, is_string_cache: false, is_ssl_read: is_ssl_r, is_ssl_write: is_ssl_w, locks: active_locks, phase: phase, contexts: contexts, fn: fn, span: expr.span, in_multi_iter: in_multi_iter, escape: escape, mhp: mhp, imm: imm, conf: conf)
             end
           else
-            seen_yield = walk_expr(fn, recv, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
+            seen_yield = walk_expr(fn, recv, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals, captured_collections)
           end
         end
 
         start_idx = expr.target.nil? && expr.kind == "prim" ? 1 : 0
         expr.args[start_idx..]?.try &.each do |arg|
-          seen_yield = walk_expr(fn, arg, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
+          seen_yield = walk_expr(fn, arg, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals, captured_collections)
         end
 
         if blk = expr.inlined_block
           extra = LockPropagation.resolve_block_locks(yield_locks, fn, expr, var_types, local_vars)
           blk_locks = extra.empty? ? active_locks : active_locks + extra.map { |l| LockHold.new(l, "exclusive") }
           blk_multi = in_multi_iter || ExecutionContextAnalyzer::MULTI_ITER_METHODS.includes?(mname)
+          blk_cb_locals = if (cb_l = callback_locals) && (bps = expr.block_params) && !bps.empty?
+                            next_cb = cb_l.dup
+                            bps.each { |bp| next_cb << bp }
+                            next_cb
+                          else
+                            callback_locals
+                          end
           blk.each do |s|
-            seen_yield = walk_stmt(fn, s, var_types, local_vars, blk_locks, phase, contexts, blk_multi, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
+            seen_yield = walk_stmt(fn, s, var_types, local_vars, blk_locks, phase, contexts, blk_multi, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, blk_cb_locals, captured_collections)
           end
         end
 
@@ -803,23 +833,23 @@ module CrystalVerifier::Analysis
 
       if expr.kind == "yield"
         if target = expr.target
-          seen_yield = walk_expr(fn, target, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
+          seen_yield = walk_expr(fn, target, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals, captured_collections)
         end
         expr.args.each do |arg|
-          seen_yield = walk_expr(fn, arg, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
+          seen_yield = walk_expr(fn, arg, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals, captured_collections)
         end
         return seen_yield
       end
 
       if target = expr.target
-        seen_yield = walk_expr(fn, target, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
+        seen_yield = walk_expr(fn, target, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals, captured_collections)
       end
       expr.args.each do |arg|
-        seen_yield = walk_expr(fn, arg, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
+        seen_yield = walk_expr(fn, arg, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals, captured_collections)
       end
       if blk = expr.inlined_block
         blk.each do |s|
-          seen_yield = walk_stmt(fn, s, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals)
+          seen_yield = walk_stmt(fn, s, var_types, local_vars, active_locks, phase, contexts, in_multi_iter, escape, mhp, imm, yield_locks, conf, exec_ctx, default_ctx, pre_yield, seen_yield, reported_mt005, callback_locals, captured_collections)
         end
       end
       seen_yield
@@ -848,7 +878,7 @@ module CrystalVerifier::Analysis
       conf : ConfinementAnalyzer,
     ) : Nil
       return if sync_handle_field?(type_name)
-      if idx = state_root.index('#')
+      if (idx = state_root.index('#')) && !state_root[(idx + 1)..].includes?(':')
         owner = state_root[0...idx]
         ivar = state_root[(idx + 1)..]
         if td = @types_by_name[owner]?
@@ -908,7 +938,7 @@ module CrystalVerifier::Analysis
       return if phase == BootPhase::PreConcurrencyBoot
       return if sync_handle_field?(type_name)
       return if reported_mt005.includes?(state_root)
-      if idx = state_root.index('#')
+      if (idx = state_root.index('#')) && !state_root[(idx + 1)..].includes?(':')
         owner = state_root[0...idx]
         ivar = state_root[(idx + 1)..]
         return if conf.confined_type?(owner)
@@ -1017,7 +1047,7 @@ module CrystalVerifier::Analysis
             next if protected_pair?(w, c)
             # A single access site only conflicts with itself if executed by multiple parallel instances
             # or when mutating a class/global collection across concurrent steady-state calls.
-            is_global_collection_write = w.is_collection_op && (state_root.includes?("::@@") || state_root.starts_with?('$'))
+            is_global_collection_write = w.is_collection_op && (state_root.includes?("::@@") || state_root.starts_with?('$') || state_root.starts_with?("const:"))
             if w.site_key == c.site_key && !w.in_multi_iter && accs.size == 1 && !w.is_lazy_memo && !is_global_collection_write
               next
             end
@@ -1503,6 +1533,12 @@ module CrystalVerifier::Analysis
       when "ivar", "cvar", "global"
         name = recv.name || return nil
         return canonical_var_root(fn.owner, name, var_types)
+      when "path", "const"
+        name = recv.name || return nil
+        tname = resolve_expr_type(recv, var_types)
+        return nil if tname.empty? || tname == "Unknown" || tname.ends_with?(".class")
+        base = EscapeAnalyzer.base_type_name(tname)
+        return {"const:#{name}", tname} if UNSAFE_COLLECTIONS.includes?(base)
       when "call"
         mname = recv.name || return nil
         if recv.args.empty?
@@ -1525,7 +1561,11 @@ module CrystalVerifier::Analysis
     end
 
     private def canonical_var_root(owner : String, name : String, var_types : Hash(String, String)) : Tuple(String, String)
-      if name.starts_with?("@@")
+      if name.starts_with?("const:")
+        raw = name.lchop("const:")
+        tname = var_types[name]? || var_types[raw]? || "Unknown"
+        {name, tname}
+      elsif name.starts_with?("@@")
         tname = lookup_class_field_type(owner, name) || var_types[name]? || "Unknown"
         {"#{owner}::#{name}", tname}
       elsif name.starts_with?('@')
@@ -1668,6 +1708,116 @@ module CrystalVerifier::Analysis
       end
       scan_var_types(fn.body, types, locals)
       {types, locals}
+    end
+
+    private def collect_captured_collections(fn : CIR::Function, var_types : Hash(String, String)) : Set(String)
+      outer_locals = Set(String).new
+      fn.params.each do |p|
+        outer_locals << p.name unless p.name.starts_with?('@') || p.name.starts_with?('%')
+      end
+      collect_outer_locals(fn.body, outer_locals)
+      captured = Set(String).new
+      return captured if outer_locals.empty?
+      scan_captured_stmts(fn.body, var_types, outer_locals, Set(String).new, in_concurrent: false, captured: captured)
+      captured
+    end
+
+    private def collect_outer_locals(stmts : Array(CIR::Stmt), outer_locals : Set(String)) : Nil
+      stmts.each do |stmt|
+        next if stmt.kind == "spawn"
+        if stmt.kind == "assign" && (target = stmt.target)
+          if !target.starts_with?('@') && !target.starts_with?('$') && !target.starts_with?('%') && !target.includes?('[')
+            outer_locals << target
+          end
+        end
+        collect_outer_locals_expr(stmt.cond.not_nil!, outer_locals) if stmt.cond
+        collect_outer_locals_expr(stmt.expr.not_nil!, outer_locals) if stmt.expr
+        collect_outer_locals(stmt.body, outer_locals)
+        collect_outer_locals(stmt.else_body, outer_locals)
+        collect_outer_locals(stmt.ensure_body, outer_locals)
+      end
+    end
+
+    private def collect_outer_locals_expr(expr : CIR::Expr, outer_locals : Set(String)) : Nil
+      if expr.kind == "call" && (expr.name == "spawn" || ExecutionContextAnalyzer::CONCURRENT_CALLBACK_METHODS.includes?(expr.name || ""))
+        collect_outer_locals_expr(expr.target.not_nil!, outer_locals) if expr.target
+        expr.args.each { |a| collect_outer_locals_expr(a, outer_locals) }
+        return
+      end
+      collect_outer_locals_expr(expr.target.not_nil!, outer_locals) if expr.target
+      expr.args.each { |a| collect_outer_locals_expr(a, outer_locals) }
+      if blk = expr.inlined_block
+        collect_outer_locals(blk, outer_locals) unless blk.size == 1 && blk.first.kind == "spawn"
+      end
+    end
+
+    private def scan_captured_stmts(
+      stmts : Array(CIR::Stmt),
+      var_types : Hash(String, String),
+      outer_locals : Set(String),
+      inner_locals : Set(String),
+      in_concurrent : Bool,
+      captured : Set(String),
+    ) : Nil
+      stmts.each do |stmt|
+        if stmt.kind == "spawn"
+          next_inner = in_concurrent ? inner_locals.dup : Set(String).new
+          scan_captured_stmts(stmt.body, var_types, outer_locals, next_inner, in_concurrent: true, captured: captured)
+          next
+        end
+        if in_concurrent && stmt.kind == "assign" && (target = stmt.target)
+          if !target.starts_with?('@') && !target.starts_with?('$') && !target.includes?('[')
+            inner_locals << target
+          end
+        end
+        scan_captured_expr(stmt.cond.not_nil!, var_types, outer_locals, inner_locals, in_concurrent, captured) if stmt.cond
+        scan_captured_expr(stmt.expr.not_nil!, var_types, outer_locals, inner_locals, in_concurrent, captured) if stmt.expr
+        scan_captured_stmts(stmt.body, var_types, outer_locals, inner_locals, in_concurrent, captured)
+        scan_captured_stmts(stmt.else_body, var_types, outer_locals, inner_locals, in_concurrent, captured)
+        scan_captured_stmts(stmt.ensure_body, var_types, outer_locals, inner_locals, in_concurrent, captured)
+      end
+    end
+
+    private def scan_captured_expr(
+      expr : CIR::Expr,
+      var_types : Hash(String, String),
+      outer_locals : Set(String),
+      inner_locals : Set(String),
+      in_concurrent : Bool,
+      captured : Set(String),
+    ) : Nil
+      if expr.kind == "call" && (ExecutionContextAnalyzer::CONCURRENT_CALLBACK_METHODS.includes?(expr.name || "") || expr.name == "spawn")
+        scan_captured_expr(expr.target.not_nil!, var_types, outer_locals, inner_locals, in_concurrent, captured) if expr.target
+        expr.args.each { |a| scan_captured_expr(a, var_types, outer_locals, inner_locals, in_concurrent, captured) }
+        if blk = expr.inlined_block
+          next_inner = in_concurrent ? inner_locals.dup : Set(String).new
+          expr.block_params.try &.each { |bp| next_inner << bp }
+          scan_captured_stmts(blk, var_types, outer_locals, next_inner, in_concurrent: true, captured: captured)
+        end
+        return
+      end
+      if in_concurrent && (expr.kind == "call" || (expr.kind == "prim" && expr.op == CIR::PrimOp::CrystalShl))
+        if recv = expr.target || (expr.kind == "prim" ? expr.args.first? : nil)
+          if recv.kind == "var" && (vname = recv.name) && !vname.starts_with?('%') && outer_locals.includes?(vname) && !inner_locals.includes?(vname)
+            vt = resolve_expr_type(recv, var_types)
+            if UNSAFE_COLLECTIONS.includes?(EscapeAnalyzer.base_type_name(vt))
+              captured << vname
+            end
+          end
+        end
+      end
+      scan_captured_expr(expr.target.not_nil!, var_types, outer_locals, inner_locals, in_concurrent, captured) if expr.target
+      expr.args.each { |a| scan_captured_expr(a, var_types, outer_locals, inner_locals, in_concurrent, captured) }
+      if blk = expr.inlined_block
+        blk_inner = if in_concurrent && (bps = expr.block_params) && !bps.empty?
+                      next_inner = inner_locals.dup
+                      bps.each { |bp| next_inner << bp }
+                      next_inner
+                    else
+                      inner_locals
+                    end
+        scan_captured_stmts(blk, var_types, outer_locals, blk_inner, in_concurrent, captured)
+      end
     end
 
     private def scan_var_types(stmts : Array(CIR::Stmt), types : Hash(String, String), locals : Set(String)) : Nil
