@@ -463,6 +463,9 @@ module CrystalVerifier::Analysis
         scan_stmt_list(stmt.else_body, fn, local_caps, value_used)
       when "while"
         if cond = stmt.cond
+          if stmt.body.empty?
+            emit_if_try_send_issue(cond, fn, local_caps)
+          end
           scan_expr(cond, fn, local_caps, value_used: true)
         end
         scan_stmt_list(stmt.body, fn, local_caps, value_used: false)
@@ -518,25 +521,11 @@ module CrystalVerifier::Analysis
           return
         end
 
-        if info = direct_try_send_issue(expr, fn, local_caps)
-          cap_desc = format_capacity_reason(info)
-          add_diagnostic(
-            code: CODE_IGNORED_TRY_SEND,
-            severity: "error",
-            message: "#{CODE_IGNORED_TRY_SEND} in #{fn.id}: discarded `#{expr.name}` result on #{info.channel_label} (#{cap_desc}). Signal can be silently lost if no receiver is waiting; check the Bool return or use a buffered coalescing channel (e.g. Channel(Nil).new(1)).",
-            span: expr.span,
-          )
-        elsif expr.kind == "call" && expr.type_name.in?({"Bool", "Unknown"}) && (cname = expr.name)
+        if emit_if_try_send_issue(expr, fn, local_caps)
+          # emitted CH001
+        elsif expr.kind == "call" && expr.type_name == "Bool" && (cname = expr.name)
           callees = resolve_callees(expr, fn.owner)
-          if prop = callees.compact_map { |c| @try_send_propagators[c.id]? }.first?
-            origin_loc = "#{prop.origin_span.file}:#{prop.origin_span.line}"
-            add_diagnostic(
-              code: CODE_IGNORED_TRY_SEND,
-              severity: "error",
-              message: "#{CODE_IGNORED_TRY_SEND} in #{fn.id}: discarded result of `#{cname}` which propagates `try_send?`/`try_send` from #{prop.origin_fn_id} (#{origin_loc}) on #{prop.channel_label} (#{format_capacity_reason(prop)}). Check the returned Bool or synchronize signaling with state transitions.",
-              span: expr.span,
-            )
-          elsif expr.type_name == "Bool" && !callees.empty? && callees.all? { |c| @failure_bool_fns.includes?(c.id) }
+          if !callees.empty? && callees.all? { |c| @failure_bool_fns.includes?(c.id) }
             target_id = callees.first.id
             add_diagnostic(
               code: CODE_IGNORED_FAILURE_BOOL,
@@ -569,6 +558,37 @@ module CrystalVerifier::Analysis
                    end
         scan_stmt_list(blk, fn, local_caps, value_used: blk_used)
       end
+    end
+
+    private def emit_if_try_send_issue(
+      expr : CIR::Expr,
+      fn : CIR::Function,
+      local_caps : Hash(String, Int32),
+    ) : Bool
+      if info = direct_try_send_issue(expr, fn, local_caps)
+        cap_desc = format_capacity_reason(info)
+        add_diagnostic(
+          code: CODE_IGNORED_TRY_SEND,
+          severity: "error",
+          message: "#{CODE_IGNORED_TRY_SEND} in #{fn.id}: discarded `#{expr.name}` result on #{info.channel_label} (#{cap_desc}). Signal can be silently lost if no receiver is waiting; check the Bool return or use a buffered coalescing channel (e.g. Channel(Nil).new(1)).",
+          span: expr.span,
+        )
+        return true
+      end
+      if expr.kind == "call" && expr.type_name.in?({"Bool", "Unknown"}) && (cname = expr.name)
+        callees = resolve_callees(expr, fn.owner)
+        if prop = callees.compact_map { |c| @try_send_propagators[c.id]? }.first?
+          origin_loc = "#{prop.origin_span.file}:#{prop.origin_span.line}"
+          add_diagnostic(
+            code: CODE_IGNORED_TRY_SEND,
+            severity: "error",
+            message: "#{CODE_IGNORED_TRY_SEND} in #{fn.id}: discarded result of `#{cname}` which propagates `try_send?`/`try_send` from #{prop.origin_fn_id} (#{origin_loc}) on #{prop.channel_label} (#{format_capacity_reason(prop)}). Check the returned Bool or synchronize signaling with state transitions.",
+            span: expr.span,
+          )
+          return true
+        end
+      end
+      false
     end
 
     private def direct_try_send_issue(

@@ -68,6 +68,18 @@ module CrystalVerifier::Analysis
       "sleep", "receive", "receive?", "gets", "read_line", "connect",
     }
 
+    BLOCKING_FILE_METHODS = Set{
+      "write", "read", "open", "fsync", "fdatasync", "rename", "delete",
+      "copy", "append", "touch", "truncate", "mkdir", "mkdir_p",
+    }
+
+    BLOCKING_IO_METHODS = Set{
+      "read", "write", "flush", "fsync", "fdatasync", "read_fully",
+      "read_bytes", "write_bytes", "copy", "gets", "read_line",
+    }
+
+    MAX_BLOCKING_DEPTH = 3
+
     LOG_RECEIVERS = Set{"Log", "LOG", "@log", "logger", "Logger"}
 
     INT_INFO = {
@@ -108,10 +120,17 @@ module CrystalVerifier::Analysis
       end
     end
 
-    private struct PathFacts
+    private record BlockingSummary,
+      label : String,
+      severity : String,
+      depth : Int32,
+      via : String
+
+    private class PathFacts
       property nonzero : Set(String)
       property non_nil : Set(String)
       property bounded : Set(String)
+      property non_negative : Set(String)
       property yielded_since_check : Set(String)
       property ranges : Hash(String, IntRange)
       property const_sizes : Hash(String, BigInt)
@@ -122,6 +141,7 @@ module CrystalVerifier::Analysis
         @nonzero = Set(String).new,
         @non_nil = Set(String).new,
         @bounded = Set(String).new,
+        @non_negative = Set(String).new,
         @yielded_since_check = Set(String).new,
         @ranges = {} of String => IntRange,
         @const_sizes = {} of String => BigInt,
@@ -135,12 +155,48 @@ module CrystalVerifier::Analysis
           @nonzero.dup,
           @non_nil.dup,
           @bounded.dup,
+          @non_negative.dup,
           @yielded_since_check.dup,
           @ranges.dup,
           @const_sizes.dup,
           @host_vars.dup,
           @eq_guarded_hosts.dup,
         )
+      end
+
+      def copy_from(other : PathFacts) : Nil
+        @nonzero = other.nonzero
+        @non_nil = other.non_nil
+        @bounded = other.bounded
+        @non_negative = other.non_negative
+        @yielded_since_check = other.yielded_since_check
+        @ranges = other.ranges
+        @const_sizes = other.const_sizes
+        @host_vars = other.host_vars
+        @eq_guarded_hosts = other.eq_guarded_hosts
+      end
+
+      def intersect_with(other : PathFacts) : Nil
+        @nonzero = @nonzero & other.nonzero
+        @non_nil = @non_nil & other.non_nil
+        @bounded = @bounded & other.bounded
+        @non_negative = @non_negative & other.non_negative
+        @host_vars = @host_vars & other.host_vars
+        @eq_guarded_hosts = @eq_guarded_hosts & other.eq_guarded_hosts
+        merged_ranges = {} of String => IntRange
+        @ranges.each do |k, tr|
+          if er = other.ranges[k]?
+            merged_ranges[k] = {tr[0] < er[0] ? tr[0] : er[0], tr[1] > er[1] ? tr[1] : er[1]}
+          end
+        end
+        @ranges = merged_ranges
+        merged_sizes = {} of String => BigInt
+        @const_sizes.each do |k, ts|
+          if es = other.const_sizes[k]?
+            merged_sizes[k] = ts > es ? ts : es
+          end
+        end
+        @const_sizes = merged_sizes
       end
     end
 
@@ -160,6 +216,8 @@ module CrystalVerifier::Analysis
       @raw = [] of BugFinding
       @types_by_name = {} of String => CIR::TypeDef
       @funcs_by_owner_name = {} of Tuple(String, String) => Array(CIR::Function)
+      @no_return_fns = Set(String).new
+      @blocking_summaries = {} of String => BlockingSummary
       @mod.types.each { |td| @types_by_name[td.name] = td }
       @mod.functions.each do |fn|
         (@funcs_by_owner_name[{fn.owner, fn.name}] ||= [] of CIR::Function) << fn
@@ -168,6 +226,8 @@ module CrystalVerifier::Analysis
 
     def hunt : Array(BugFinding)
       @raw.clear
+      build_no_return_fns
+      build_blocking_summaries
       exec_ctx = ExecutionContextAnalyzer.new(@mod).analyze
 
       if rule_enabled?(RULE_SEMANTIC_CONTRACT)
@@ -187,6 +247,9 @@ module CrystalVerifier::Analysis
         # Parameters typed without Nil are already non-nil.
         fn.params.each do |p|
           facts.non_nil << p.name unless nilable_type?(p.type_name)
+          if info = INT_INFO[p.type_name]?
+            facts.non_negative << p.name unless info[1]
+          end
         end
         walk_stmts(fn, fn.body, vt, facts, active_lock: nil, exec_ctx: exec_ctx, in_guard: false, to_int_targets: to_int_targets)
 
@@ -292,7 +355,7 @@ module CrystalVerifier::Analysis
       end
       out = [] of BugFinding
       grouped.each_value do |group|
-        sorted = group.sort_by { |f| {f.file, f.line, f.method} }
+        sorted = group.sort_by { |f| {severity_rank(f.severity), f.file, f.line, f.method} }
         best = sorted.first
         out << BugFinding.new(
           repo: best.repo,
@@ -329,6 +392,10 @@ module CrystalVerifier::Analysis
           lock = s.lock_name || "@lock"
           walk_stmts(fn, s.body, vt, facts.dup, active_lock: lock, exec_ctx: exec_ctx, in_guard: false, to_int_targets: to_int_targets)
           next
+        when "spawn"
+          walk_expr(fn, s.expr.not_nil!, vt, facts, active_lock: nil, exec_ctx: exec_ctx, in_guard: false, to_int_targets: to_int_targets) if s.expr
+          walk_stmts(fn, s.body, vt, facts.dup, active_lock: nil, exec_ctx: exec_ctx, in_guard: false, to_int_targets: to_int_targets)
+          next
         when "if"
           if cond = s.cond
             walk_expr(fn, cond, vt, facts, active_lock, exec_ctx, in_guard: true, to_int_targets: to_int_targets)
@@ -339,28 +406,12 @@ module CrystalVerifier::Analysis
             then_exits = walk_stmts(fn, s.body, vt, then_facts, active_lock, exec_ctx, in_guard: false, to_int_targets: to_int_targets)
             else_exits = walk_stmts(fn, s.else_body, vt, else_facts, active_lock, exec_ctx, in_guard: false, to_int_targets: to_int_targets)
             if then_exits && !else_exits
-              facts = else_facts
+              facts.copy_from(else_facts)
             elsif else_exits && !then_exits
-              facts = then_facts
+              facts.copy_from(then_facts)
             elsif !then_exits && !else_exits
-              facts.nonzero = then_facts.nonzero & else_facts.nonzero
-              facts.non_nil = then_facts.non_nil & else_facts.non_nil
-              facts.bounded = then_facts.bounded & else_facts.bounded
-              facts.host_vars = then_facts.host_vars & else_facts.host_vars
-              merged_ranges = {} of String => IntRange
-              then_facts.ranges.each do |k, tr|
-                if er = else_facts.ranges[k]?
-                  merged_ranges[k] = {tr[0] < er[0] ? tr[0] : er[0], tr[1] > er[1] ? tr[1] : er[1]}
-                end
-              end
-              facts.ranges = merged_ranges
-              merged_sizes = {} of String => BigInt
-              then_facts.const_sizes.each do |k, ts|
-                if es = else_facts.const_sizes[k]?
-                  merged_sizes[k] = ts > es ? ts : es
-                end
-              end
-              facts.const_sizes = merged_sizes
+              facts.copy_from(then_facts)
+              facts.intersect_with(else_facts)
             end
             return true if then_exits && else_exits
             next
@@ -380,7 +431,7 @@ module CrystalVerifier::Analysis
         when "expr"
           if e = s.expr
             walk_expr(fn, e, vt, facts, active_lock, exec_ctx, in_guard: in_guard, to_int_targets: to_int_targets)
-            return true if e.kind == "call" && e.name.try(&.in?("exit", "abort", "raise"))
+            return true if expr_no_return?(fn, e, vt)
             next
           end
         when "assign", "ivar_assign"
@@ -406,11 +457,13 @@ module CrystalVerifier::Analysis
     end
 
     private def update_assign_facts(t : String, e : CIR::Expr, vt : Hash(String, String), facts : PathFacts) : Nil
+      facts.non_negative.delete(t)
       if e.kind.in?("lit_int", "lit_string", "lit_bool") || (e.kind == "call" && e.name == "new")
         facts.non_nil << t
         facts.yielded_since_check.delete(t)
-        if (v = parse_int_lit(e)) && v != 0
-          facts.nonzero << t
+        if v = parse_int_lit(e)
+          facts.nonzero << t if v != 0
+          facts.non_negative << t if v >= 0
         end
       elsif e.kind == "lit_nil"
         facts.non_nil.delete(t)
@@ -421,8 +474,13 @@ module CrystalVerifier::Analysis
 
       if r = infer_int_range(e, vt, facts)
         facts.ranges[t] = r
+        facts.non_negative << t if r[0] >= 0
       else
         facts.ranges.delete(t)
+      end
+
+      if non_negative_expr?(e, vt, facts)
+        facts.non_negative << t
       end
 
       if sz = infer_max_literal_size(e, facts)
@@ -495,8 +553,6 @@ module CrystalVerifier::Analysis
         end
       elsif expr.kind == "call"
         mname = expr.name || ""
-        recv_name = expr.target.try(&.name) || ""
-        recv_type = expr.target.try(&.type_name) || ""
 
         check_unanchored_regex(fn, expr, vt, facts, in_guard, to_int_targets)
         check_host_suffix_no_dot(fn, expr, vt, facts)
@@ -512,26 +568,41 @@ module CrystalVerifier::Analysis
           end
         end
 
-        unless LOG_RECEIVERS.includes?(recv_name)
-          is_blocking = BLOCKING_CALL_NAMES.includes?(mname) ||
-                        (mname == "yield" && recv_name == "Fiber") ||
-                        (mname == "send" && recv_type.includes?("Channel")) ||
-                        (mname == "wait" && recv_type.includes?("WaitGroup")) ||
-                        (mname.in?("read", "write") && (recv_type.includes?("Socket") || recv_type.includes?("HTTP::Client")))
-          if is_blocking
+        if mname == "**" && expr.args.size == 1
+          check_int_pow_overflow(fn, expr, vt)
+        elsif mname.in?("as_i", "as_i?") && expr.args.empty?
+          check_dynamic_as_i_overflow(fn, expr, vt)
+        end
+
+        if direct = classify_blocking_call(fn, expr, vt)
+          label, sev = direct
+          if sev == "high"
             facts.yielded_since_check.concat(facts.non_nil.select(&.starts_with?('@')))
-            if active_lock
-              emit(
-                RULE_BLOCKING_IN_LOCK,
-                "high",
-                "BLOCKING_CALL_UNDER_LOCK",
-                "#{fn.owner}##{active_lock}",
-                fn,
-                expr.span,
-                "Blocking/yielding call `#{mname}` executed while holding lock `#{active_lock}`.",
-                "Move `#{mname}` outside `#{active_lock}.synchronize` (snapshot state under the lock, do I/O/channel ops after unlocking).",
-              )
-            end
+          end
+          if active_lock
+            emit(
+              RULE_BLOCKING_IN_LOCK,
+              sev,
+              "BLOCKING_CALL_UNDER_LOCK",
+              "#{fn.owner}##{active_lock}",
+              fn,
+              expr.span,
+              "Blocking/yielding/I/O call `#{label}` executed while holding lock `#{active_lock}`.",
+              "Move `#{label}` outside `#{active_lock}.synchronize` (snapshot state under the lock, do I/O/channel ops after unlocking).",
+            )
+          end
+        elsif active_lock && !log_receiver?(expr) && mname != "spawn"
+          if sum = best_transitive_blocking_summary(fn, expr, vt)
+            emit(
+              RULE_BLOCKING_IN_LOCK,
+              sum.severity,
+              "BLOCKING_CALL_UNDER_LOCK",
+              "#{fn.owner}##{active_lock}",
+              fn,
+              expr.span,
+              "Blocking/yielding/I/O call `#{mname}` (transitively invokes `#{sum.label}` via `#{sum.via}`, depth #{sum.depth}) executed while holding lock `#{active_lock}`.",
+              "Move `#{mname}` outside `#{active_lock}.synchronize` (snapshot state under the lock, do I/O/channel ops after unlocking).",
+            )
           end
         end
 
@@ -547,14 +618,15 @@ module CrystalVerifier::Analysis
         end
       end
 
+      is_spawn = expr.kind == "call" && expr.name == "spawn"
       child_guard = in_guard && expr.kind.in?("prim", "block", "call")
       walk_expr(fn, expr.target.not_nil!, vt, facts, active_lock, exec_ctx, in_guard: child_guard, to_int_targets: to_int_targets) if expr.target
-      expr.args.each { |a| walk_expr(fn, a, vt, facts, active_lock, exec_ctx, in_guard: child_guard, to_int_targets: to_int_targets) }
+      expr.args.each { |a| walk_expr(fn, a, vt, facts, is_spawn ? nil : active_lock, exec_ctx, in_guard: child_guard, to_int_targets: to_int_targets) }
       if blk = expr.inlined_block
         if expr.kind == "block"
-          walk_stmts(fn, blk, vt, facts, active_lock, exec_ctx, in_guard: in_guard, to_int_targets: to_int_targets)
+          walk_stmts(fn, blk, vt, facts, is_spawn ? nil : active_lock, exec_ctx, in_guard: in_guard, to_int_targets: to_int_targets)
         else
-          walk_stmts(fn, blk, vt, facts.dup, active_lock, exec_ctx, in_guard: false, to_int_targets: to_int_targets)
+          walk_stmts(fn, blk, vt, facts.dup, is_spawn ? nil : active_lock, exec_ctx, in_guard: false, to_int_targets: to_int_targets)
         end
       end
     end
@@ -591,6 +663,22 @@ module CrystalVerifier::Analysis
       end
       nil
     rescue
+      nil
+    end
+
+    private def parse_bigint_bound(expr : CIR::Expr) : BigInt?
+      if v = parse_bigint_lit(expr)
+        return v
+      end
+      if expr.kind == "const" && (name = expr.name)
+        if name.ends_with?("::MAX")
+          tname = name.rchop("::MAX").lstrip(':')
+          return BugHunter.type_bounds(tname).try(&.[1])
+        elsif name.ends_with?("::MIN")
+          tname = name.rchop("::MIN").lstrip(':')
+          return BugHunter.type_bounds(tname).try(&.[0])
+        end
+      end
       nil
     end
 
@@ -680,6 +768,12 @@ module CrystalVerifier::Analysis
         end
       end
 
+      if expr.kind == "call" && expr.name == "clamp" && expr.args.size == 2
+        lo = parse_bigint_bound(expr.args[0])
+        hi = parse_bigint_bound(expr.args[1])
+        return {lo, hi} if lo && hi && lo <= hi
+      end
+
       if expr.kind == "call" && expr.name == "rand" && expr.args.size == 1
         arg = expr.args[0]
         if n = parse_bigint_lit(arg)
@@ -687,8 +781,8 @@ module CrystalVerifier::Analysis
         elsif arg.kind == "call" && arg.name == "new" && arg.args.size >= 2
           tname = (arg.target.try(&.name) || "").lstrip(':')
           if tname == "Range"
-            lo = parse_bigint_lit(arg.args[0])
-            hi = parse_bigint_lit(arg.args[1])
+            lo = parse_bigint_bound(arg.args[0])
+            hi = parse_bigint_bound(arg.args[1])
             exclusive = arg.args[2]?.try { |b| b.kind == "lit_bool" && b.value.try(&.as_bool?) == true } || false
             if lo && hi
               hi_adj = exclusive ? hi - 1 : hi
@@ -865,7 +959,7 @@ module CrystalVerifier::Analysis
       src = expr.target || expr.args[0]?
       return unless src
       return if src.kind == "lit_int"
-      src_t = src.type_name.empty? || src.type_name == "Unknown" ? (src.name ? vt[src.name]? || "" : "") : src.type_name
+      src_t = resolve_operand_type(fn, src, vt)
       dst_t = if !expr.type_name.empty? && expr.type_name != "Unknown"
                 expr.type_name
               elsif m = expr.name
@@ -891,6 +985,10 @@ module CrystalVerifier::Analysis
       name = src.name
       key = expr_fact_key(src) || name
       return if key && facts.bounded.includes?(key)
+      # Pure signed-to-unsigned cast (same or wider bit width) is safe when guaranteed >= 0.
+      if src_w <= dst_w && src_s && !dst_s && non_negative_expr?(src, vt, facts)
+        return
+      end
       msg, fix = if src_w <= dst_w && src_s && !dst_s
                    {
                      "Signed-to-unsigned cast from `#{src_t}` to `#{dst_t}` on `#{name || src.kind}` without a dominating `>= 0` check.",
@@ -923,6 +1021,100 @@ module CrystalVerifier::Analysis
           return true if facts.host_vars.includes?(n)
           low = n.lstrip('@').downcase
           return true if low == "host" || low == "hostname" || low.ends_with?("_host") || low.ends_with?("_hostname")
+        end
+      end
+      false
+    end
+
+    private def check_int_pow_overflow(fn : CIR::Function, expr : CIR::Expr, vt : Hash(String, String)) : Nil
+      base_expr = expr.target
+      exp_expr = expr.args.first?
+      return unless base_expr && exp_expr
+      base_t = resolve_operand_type(fn, base_expr, vt)
+      exp_t = resolve_operand_type(fn, exp_expr, vt)
+      return unless INT_INFO.has_key?(base_t) && INT_INFO.has_key?(exp_t)
+      if bv = parse_int_lit(base_expr)
+        return if bv == 0 || bv == 1 || bv == -1
+      end
+      if ev = parse_int_lit(exp_expr)
+        return if ev == 0 || ev == 1
+        return if base_expr.kind == "lit_int" && (bv2 = parse_int_lit(base_expr)) && ev >= 0 && ev <= 62 && safe_int_pow?(bv2, ev, base_t)
+      end
+      emit(
+        RULE_NARROWING_CAST,
+        "medium",
+        "UNCHECKED_INT_POW_OVERFLOW",
+        "#{fn.owner}##{fn.name}:pow",
+        fn,
+        expr.span,
+        "Integer exponentiation `**` on `#{base_t}` may raise `OverflowError` for large exponents.",
+        "Use floating-point math (`to_f64 ** exp`) with an upper cap, or validate the exponent before calling `**`.",
+      )
+    end
+
+    private def safe_int_pow?(base : Int64, exp : Int64, int_type : String) : Bool
+      info = INT_INFO[int_type]?
+      return false unless info
+      bits, signed = info
+      limit = signed ? (bits >= 64 ? Int64::MAX.to_u64 : ((1_u64 << (bits - 1)) - 1_u64)) : (bits >= 64 ? UInt64::MAX : ((1_u64 << bits) - 1_u64))
+      acc = 1_u128
+      b = base < 0 ? (-base).to_u128 : base.to_u128
+      exp.times do
+        return false if b != 0_u128 && acc > limit.to_u128 // b
+        acc *= b
+      end
+      true
+    end
+
+    private def check_dynamic_as_i_overflow(fn : CIR::Function, expr : CIR::Expr, vt : Hash(String, String)) : Nil
+      recv = expr.target
+      return unless recv
+      recv_t = resolve_operand_type(fn, recv, vt)
+      return unless recv_t.includes?("JSON::Any") || recv_t.includes?("YAML::Any")
+      mname = expr.name || "as_i"
+      emit(
+        RULE_NARROWING_CAST,
+        "medium",
+        "UNGUARDED_NARROWING_CAST",
+        "#{fn.owner}##{fn.name}:#{mname}_int32",
+        fn,
+        expr.span,
+        "`#{recv_t}##{mname}` narrows `Int64` to `Int32` and raises `OverflowError` for integers outside `Int32::MIN..Int32::MAX`.",
+        "Use `as_i64` / `as_i64?` and validate range bounds before converting to `Int32`.",
+      )
+    end
+
+    private def non_negative_expr?(expr : CIR::Expr, vt : Hash(String, String), facts : PathFacts) : Bool
+      if v = parse_int_lit(expr)
+        return v >= 0
+      end
+      if expr.kind == "call" && expr.args.empty? && expr.name.try(&.in?("size", "bytesize"))
+        return true
+      end
+      if expr.kind == "call" && expr.name == "clamp" && expr.args.size == 2
+        if lo = parse_bigint_bound(expr.args[0])
+          return lo >= 0
+        end
+      end
+      if expr.kind == "prim" && expr.op == CIR::PrimOp::BitAnd
+        lhs = expr.target || expr.args[0]?
+        rhs = expr.target ? expr.args[0]? : expr.args[1]?
+        return true if (lhs && (lv = parse_int_lit(lhs)) && lv >= 0) || (rhs && (rv = parse_int_lit(rhs)) && rv >= 0)
+      end
+      if expr.kind == "prim" && expr.op == CIR::PrimOp::CrystalShr
+        lhs = expr.target || expr.args[0]?
+        if lhs
+          lt = lhs.type_name.empty? || lhs.type_name == "Unknown" ? (lhs.name ? vt[lhs.name]? || "" : "") : lhs.type_name
+          if info = INT_INFO[lt]?
+            return true unless info[1]
+          end
+        end
+      end
+      if n = expr.name
+        return true if facts.non_negative.includes?(n)
+        t = expr.type_name.empty? || expr.type_name == "Unknown" ? (vt[n]? || "") : expr.type_name
+        if info = INT_INFO[t]?
+          return true unless info[1]
         end
       end
       false
@@ -1190,6 +1382,281 @@ module CrystalVerifier::Analysis
       )
     end
 
+    private def build_no_return_fns : Nil
+      @no_return_fns.clear
+      @mod.functions.each do |fn|
+        if fn.return_type.in?("NoReturn", "::NoReturn")
+          @no_return_fns << fn.id
+        end
+      end
+    end
+
+    private def expr_no_return?(fn : CIR::Function, e : CIR::Expr, vt : Hash(String, String)) : Bool
+      return true if e.type_name.in?("NoReturn", "::NoReturn")
+      return false unless e.kind == "call"
+      return true if e.name.try(&.in?("exit", "abort", "raise"))
+      callees = resolve_simple_callees(fn, e, vt)
+      !callees.empty? && callees.all? { |c| @no_return_fns.includes?(c.id) }
+    end
+
+    private def log_receiver?(expr : CIR::Expr) : Bool
+      rn = (expr.target.try(&.name) || "").lstrip(':')
+      rt = expr.target.try(&.type_name) || ""
+      LOG_RECEIVERS.includes?(rn) || rt.starts_with?("Log")
+    end
+
+    private def classify_blocking_call(fn : CIR::Function, expr : CIR::Expr, vt : Hash(String, String)) : Tuple(String, String)?
+      return nil if log_receiver?(expr)
+      mname = expr.name || ""
+      recv = expr.target
+      recv_name = (recv.try(&.name) || "").lstrip(':')
+      recv_type = recv ? resolve_operand_type(fn, recv, vt) : ""
+      recv_base = recv_type.empty? || recv_type == "Unknown" ? "" : EscapeAnalyzer.base_type_name(recv_type)
+
+      if recv_name == "File" || recv_type == "File.class" || recv_type == "::File.class"
+        if BLOCKING_FILE_METHODS.includes?(mname)
+          return {"File.#{mname}", "medium"}
+        end
+      end
+
+      if mname == "yield" && recv_name == "Fiber"
+        return {"Fiber.yield", "high"}
+      end
+      if mname == "send" && recv_type.includes?("Channel")
+        return {"Channel#send", "high"}
+      end
+      if mname == "wait" && recv_type.includes?("WaitGroup")
+        return {"WaitGroup#wait", "high"}
+      end
+
+      if BLOCKING_CALL_NAMES.includes?(mname)
+        return nil if recv_base.in?("Hash", "Array", "Set", "Deque", "String")
+        return {mname, "high"}
+      end
+
+      if BLOCKING_IO_METHODS.includes?(mname) && !recv_type.empty? && recv_type != "Unknown"
+        return nil if recv_type.includes?("IO::Memory")
+        if recv_type.includes?("Socket") || recv_type.includes?("HTTP::Client") || recv_type.includes?("OpenSSL::SSL")
+          return {"#{recv_base}##{mname}", "high"}
+        elsif recv_base.in?("File", "IO", "IO::FileDescriptor", "IO::Buffered") || recv_type.starts_with?("IO::")
+          return {"#{recv_base}##{mname}", "medium"}
+        end
+      end
+
+      nil
+    end
+
+    private def build_blocking_summaries : Nil
+      @blocking_summaries.clear
+
+      # Seed direct blocking/I/O calls at depth 0 (never crossing spawn).
+      @mod.functions.each do |fn|
+        vt = collect_var_types(fn)
+        if direct = find_direct_blocking_in_stmts(fn, fn.body, vt)
+          label, sev = direct
+          @blocking_summaries[fn.id] = BlockingSummary.new(label, sev, 0, fn.id)
+        end
+      end
+
+      # Propagate boundedly up to MAX_BLOCKING_DEPTH (cycle-safe by strict depth improvement).
+      MAX_BLOCKING_DEPTH.times do
+        changed = false
+        @mod.functions.each do |fn|
+          vt = collect_var_types(fn)
+          if cand = find_transitive_blocking_in_stmts(fn, fn.body, vt)
+            existing = @blocking_summaries[fn.id]?
+            better = if ex = existing
+                       cand.depth < ex.depth || (cand.depth == ex.depth && severity_rank(cand.severity) < severity_rank(ex.severity))
+                     else
+                       true
+                     end
+            if better && cand.depth <= MAX_BLOCKING_DEPTH
+              @blocking_summaries[fn.id] = cand
+              changed = true
+            end
+          end
+        end
+        break unless changed
+      end
+    end
+
+    private def find_direct_blocking_in_stmts(fn : CIR::Function, stmts : Array(CIR::Stmt), vt : Hash(String, String)) : Tuple(String, String)?
+      best : Tuple(String, String)? = nil
+      stmts.each do |s|
+        next if s.kind == "spawn"
+        [s.cond, s.expr].each do |opt_e|
+          if e = opt_e
+            if found = find_direct_blocking_in_expr(fn, e, vt)
+              return found if found[1] == "high"
+              best ||= found
+            end
+          end
+        end
+        [s.body, s.else_body, s.ensure_body].each do |sub|
+          if found = find_direct_blocking_in_stmts(fn, sub, vt)
+            return found if found[1] == "high"
+            best ||= found
+          end
+        end
+      end
+      best
+    end
+
+    private def find_direct_blocking_in_expr(fn : CIR::Function, expr : CIR::Expr, vt : Hash(String, String)) : Tuple(String, String)?
+      best : Tuple(String, String)? = nil
+      if expr.kind == "call"
+        return nil if expr.name == "spawn"
+        if direct = classify_blocking_call(fn, expr, vt)
+          return direct if direct[1] == "high"
+          best = direct
+        end
+      end
+      if tgt = expr.target
+        if found = find_direct_blocking_in_expr(fn, tgt, vt)
+          return found if found[1] == "high"
+          best ||= found
+        end
+      end
+      expr.args.each do |a|
+        if found = find_direct_blocking_in_expr(fn, a, vt)
+          return found if found[1] == "high"
+          best ||= found
+        end
+      end
+      if blk = expr.inlined_block
+        if found = find_direct_blocking_in_stmts(fn, blk, vt)
+          return found if found[1] == "high"
+          best ||= found
+        end
+      end
+      best
+    end
+
+    private def find_transitive_blocking_in_stmts(fn : CIR::Function, stmts : Array(CIR::Stmt), vt : Hash(String, String)) : BlockingSummary?
+      best : BlockingSummary? = nil
+      stmts.each do |s|
+        next if s.kind == "spawn"
+        [s.cond, s.expr].each do |opt_e|
+          if e = opt_e
+            if found = find_transitive_blocking_in_expr(fn, e, vt)
+              best = pick_better_summary(best, found)
+            end
+          end
+        end
+        [s.body, s.else_body, s.ensure_body].each do |sub|
+          if found = find_transitive_blocking_in_stmts(fn, sub, vt)
+            best = pick_better_summary(best, found)
+          end
+        end
+      end
+      best
+    end
+
+    private def find_transitive_blocking_in_expr(fn : CIR::Function, expr : CIR::Expr, vt : Hash(String, String)) : BlockingSummary?
+      best : BlockingSummary? = nil
+      if expr.kind == "call"
+        return nil if expr.name == "spawn"
+        unless log_receiver?(expr)
+          if found = best_transitive_blocking_summary(fn, expr, vt)
+            best = pick_better_summary(best, found)
+          end
+        end
+      end
+      if tgt = expr.target
+        if found = find_transitive_blocking_in_expr(fn, tgt, vt)
+          best = pick_better_summary(best, found)
+        end
+      end
+      expr.args.each do |a|
+        if found = find_transitive_blocking_in_expr(fn, a, vt)
+          best = pick_better_summary(best, found)
+        end
+      end
+      if blk = expr.inlined_block
+        if found = find_transitive_blocking_in_stmts(fn, blk, vt)
+          best = pick_better_summary(best, found)
+        end
+      end
+      best
+    end
+
+    private def best_transitive_blocking_summary(fn : CIR::Function, expr : CIR::Expr, vt : Hash(String, String)) : BlockingSummary?
+      best : BlockingSummary? = nil
+      resolve_simple_callees(fn, expr, vt).each do |callee|
+        next if callee.id == fn.id
+        if sum = @blocking_summaries[callee.id]?
+          next_depth = sum.depth + 1
+          next if next_depth > MAX_BLOCKING_DEPTH
+          cand = BlockingSummary.new(sum.label, sum.severity, next_depth, callee.id)
+          best = pick_better_summary(best, cand)
+        end
+      end
+      best
+    end
+
+    private def pick_better_summary(current : BlockingSummary?, cand : BlockingSummary) : BlockingSummary
+      return cand unless current
+      if cand.depth < current.depth
+        cand
+      elsif cand.depth == current.depth && severity_rank(cand.severity) < severity_rank(current.severity)
+        cand
+      else
+        current
+      end
+    end
+
+    private def resolve_simple_callees(fn : CIR::Function, expr : CIR::Expr, vt : Hash(String, String)) : Array(CIR::Function)
+      mname = expr.name
+      return [] of CIR::Function unless mname
+      owners = [] of String
+      if tgt = expr.target
+        if tgt.name == "self"
+          owners << fn.owner
+        elsif tgt.kind == "const" && (cn = tgt.name)
+          owners << cn.lstrip(':')
+        else
+          rt = resolve_operand_type(fn, tgt, vt)
+          rt.split('|').each do |part|
+            cleaned = part.strip.lstrip(':').rstrip('+')
+            cleaned = cleaned.rchop(".class") if cleaned.ends_with?(".class")
+            next if cleaned.empty? || cleaned == "Nil" || cleaned == "Unknown"
+            owners << cleaned
+          end
+        end
+      else
+        owners << fn.owner
+      end
+
+      found = [] of CIR::Function
+      seen = Set(String).new
+      owners.uniq.each do |owner|
+        candidates = @funcs_by_owner_name[{owner, mname}]?
+        unless candidates
+          if parents = @types_by_name[owner]?.try(&.parents)
+            parents.each do |par|
+              if pcands = @funcs_by_owner_name[{par, mname}]?
+                candidates = pcands
+                break
+              end
+            end
+          end
+        end
+        next unless candidates
+        narrowed = if candidates.size > 1
+                     by_arity = candidates.select { |c| c.params.size == expr.args.size }
+                     by_arity.empty? ? candidates : by_arity
+                   else
+                     candidates
+                   end
+        narrowed.each do |c|
+          next if seen.includes?(c.id)
+          seen << c.id
+          found << c
+        end
+      end
+      found
+    end
+
     private def check_lock_without_ensure(fn : CIR::Function) : Nil
       lock_span : CIR::Span? = nil
       lock_name : String? = nil
@@ -1321,39 +1788,66 @@ module CrystalVerifier::Analysis
             facts.eq_guarded_hosts << lit.downcase
           end
         end
-        lhs_key = expr_fact_key(lhs) || lhs.name
-        rhs_val = parse_bigint_lit(rhs)
-        if op == CIR::PrimOp::Neq && positive && lhs.name && rhs_val == 0
-          facts.nonzero << lhs.name.not_nil!
-        elsif op == CIR::PrimOp::Eq && !positive && lhs.name && rhs_val == 0
-          facts.nonzero << lhs.name.not_nil!
+        lhs_val = parse_bigint_bound(lhs)
+        rhs_val = parse_bigint_bound(rhs)
+        if lhs_val && !rhs_val
+          flipped_op = case op
+                       when CIR::PrimOp::Lt  then CIR::PrimOp::Gt
+                       when CIR::PrimOp::Lte then CIR::PrimOp::Gte
+                       when CIR::PrimOp::Gt  then CIR::PrimOp::Lt
+                       when CIR::PrimOp::Gte then CIR::PrimOp::Lte
+                       else                       op
+                       end
+          apply_range_cmp_facts(rhs, flipped_op, lhs_val, vt, facts, positive)
+        elsif rhs_val
+          apply_range_cmp_facts(lhs, op, rhs_val, vt, facts, positive)
         end
+      end
+    end
 
-        if lhs_key && rhs_val
-          lhs_bounds = BugHunter.type_bounds(resolve_operand_type_simple(lhs, vt))
-          is_size_call = lhs.kind == "call" && lhs.name.try(&.in?("size", "bytesize")) && lhs.args.empty?
-          cur_lo = facts.ranges[lhs_key]?.try(&.[0]) || lhs_bounds.try(&.[0]) || (is_size_call ? BigInt.new(0) : BigInt.new(Int128::MIN))
-          cur_hi = facts.ranges[lhs_key]?.try(&.[1]) || lhs_bounds.try(&.[1]) || BigInt.new(Int128::MAX)
+    private def apply_range_cmp_facts(
+      target : CIR::Expr,
+      op : CIR::PrimOp,
+      bound : BigInt,
+      vt : Hash(String, String),
+      facts : PathFacts,
+      positive : Bool,
+    ) : Nil
+      key = expr_fact_key(target) || target.name
+      return unless key
 
-          case {op, positive}
-          when {CIR::PrimOp::Gt, true}, {CIR::PrimOp::Lte, false}
-            facts.nonzero << lhs.name.not_nil! if lhs.name && rhs_val >= 0
-            new_lo = rhs_val + 1
-            facts.ranges[lhs_key] = {new_lo > cur_lo ? new_lo : cur_lo, cur_hi}
-          when {CIR::PrimOp::Gte, true}, {CIR::PrimOp::Lt, false}
-            facts.nonzero << lhs.name.not_nil! if lhs.name && rhs_val > 0
-            facts.ranges[lhs_key] = {rhs_val > cur_lo ? rhs_val : cur_lo, cur_hi}
-          when {CIR::PrimOp::Lt, true}, {CIR::PrimOp::Gte, false}
-            facts.nonzero << lhs.name.not_nil! if lhs.name && rhs_val <= 0
-            new_hi = rhs_val - 1
-            facts.ranges[lhs_key] = {cur_lo, new_hi < cur_hi ? new_hi : cur_hi}
-          when {CIR::PrimOp::Lte, true}, {CIR::PrimOp::Gt, false}
-            facts.nonzero << lhs.name.not_nil! if lhs.name && rhs_val < 0
-            facts.ranges[lhs_key] = {cur_lo, rhs_val < cur_hi ? rhs_val : cur_hi}
-          when {CIR::PrimOp::Eq, true}
-            facts.ranges[lhs_key] = {rhs_val, rhs_val}
-          end
-        end
+      if op == CIR::PrimOp::Neq && positive && target.name && bound == 0
+        facts.nonzero << target.name.not_nil!
+      elsif op == CIR::PrimOp::Eq && !positive && target.name && bound == 0
+        facts.nonzero << target.name.not_nil!
+      end
+
+      target_bounds = BugHunter.type_bounds(resolve_operand_type_simple(target, vt))
+      is_size_call = target.kind == "call" && target.name.try(&.in?("size", "bytesize")) && target.args.empty?
+      cur_lo = facts.ranges[key]?.try(&.[0]) || target_bounds.try(&.[0]) || (is_size_call ? BigInt.new(0) : BigInt.new(Int128::MIN))
+      cur_hi = facts.ranges[key]?.try(&.[1]) || target_bounds.try(&.[1]) || BigInt.new(Int128::MAX)
+
+      case {op, positive}
+      when {CIR::PrimOp::Gt, true}, {CIR::PrimOp::Lte, false}
+        facts.nonzero << target.name.not_nil! if target.name && bound >= 0
+        facts.non_negative << target.name.not_nil! if target.name && bound >= -1
+        new_lo = bound + 1
+        facts.ranges[key] = {new_lo > cur_lo ? new_lo : cur_lo, cur_hi}
+      when {CIR::PrimOp::Gte, true}, {CIR::PrimOp::Lt, false}
+        facts.nonzero << target.name.not_nil! if target.name && bound > 0
+        facts.non_negative << target.name.not_nil! if target.name && bound >= 0
+        facts.ranges[key] = {bound > cur_lo ? bound : cur_lo, cur_hi}
+      when {CIR::PrimOp::Lt, true}, {CIR::PrimOp::Gte, false}
+        facts.nonzero << target.name.not_nil! if target.name && bound <= 0
+        new_hi = bound - 1
+        facts.ranges[key] = {cur_lo, new_hi < cur_hi ? new_hi : cur_hi}
+      when {CIR::PrimOp::Lte, true}, {CIR::PrimOp::Gt, false}
+        facts.nonzero << target.name.not_nil! if target.name && bound < 0
+        facts.ranges[key] = {cur_lo, bound < cur_hi ? bound : cur_hi}
+      when {CIR::PrimOp::Eq, true}
+        facts.nonzero << target.name.not_nil! if target.name && bound != 0
+        facts.non_negative << target.name.not_nil! if target.name && bound >= 0
+        facts.ranges[key] = {bound, bound}
       end
     end
 

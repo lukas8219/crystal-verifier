@@ -1,0 +1,27 @@
+name = "lavinmq_replay"
+repo = "cloudamqp/lavinmq"
+entrypoint = "src/lavinmq.cr"
+targets = ["LavinMQ*", "RingConsistentHasher", "MFile"]
+
+[guarded_by]
+"LavinMQ::AMQP::Queue#@msg_store" = "@msg_store_lock"
+"LavinMQ::AMQP::Queue#@consumers" = "@consumers_lock"
+"LavinMQ::AMQP::Channel#@unacked" = "@unack_lock"
+"LavinMQ::AMQP::Client#@socket" = "@write_lock"
+"LavinMQ::MQTT::Client#@socket" = "@write_lock"
+"LavinMQ::VHost#@queues" = "@queues_lock"
+"LavinMQ::VHost#@exchanges" = "@exchanges_lock"
+
+[invariants]
+"LavinMQ::AMQP::Consumer" = ["@unacked <= @prefetch_count"]
+"LavinMQ::AMQP::Channel" = ["@unacked.size >= 0"]
+
+[slices]
+queue_lifecycle = ["LavinMQ::AMQP::Queue", "LavinMQ::AMQP::DurableQueue", "LavinMQ::AMQP::PriorityQueue", "LavinMQ::AMQP::Consumer", "LavinMQ::AMQP::Stream", "LavinMQ::AMQP::StreamConsumer", "LavinMQ::AMQP::StreamCursor", "LavinMQ::AMQP::StreamMessageStore", "LavinMQ::AMQP::StreamOffset", "LavinMQ::AMQP::ConsumerOffsets", "LavinMQ::AMQP::ConsumerFilter", "LavinMQ::AMQP::StreamFilter", "LavinMQ::AMQP::GISFilter", "LavinMQ::AMQP::KVFilter", "LavinMQ::AMQP::XStreamFilter", "LavinMQ::QueueFactory", "LavinMQ::QueueState"]
+storage = ["MFile", "LavinMQ::Message", "LavinMQ::BytesMessage", "LavinMQ::Envelope", "LavinMQ::MessageStore", "LavinMQ::Persister", "LavinMQ::SegmentPosition", "LavinMQ::UnackedMessage", "LavinMQ::MemoryPressureReclaimer", "RingConsistentHasher", "LavinMQ::JumpConsistentHasher", "LavinMQ::MinHeap", "LavinMQ::RateLimiter"]
+raft_replication = ["LavinMQ::Clustering", "LavinMQ::Etcd"]
+amqp_client_channel = ["LavinMQ::AMQP::Client", "LavinMQ::AMQP::Channel", "LavinMQ::AMQP::Server", "LavinMQ::AMQP::ConnectionFactory", "LavinMQ::AMQP::Exchange", "LavinMQ::AMQP::DefaultExchange", "LavinMQ::AMQP::DirectExchange", "LavinMQ::AMQP::FanoutExchange", "LavinMQ::AMQP::HeadersExchange", "LavinMQ::AMQP::TopicExchange", "LavinMQ::AMQP::TopicBindingKey", "LavinMQ::AMQP::ConsistentHashExchange", "LavinMQ::AMQP::FederationExchange", "LavinMQ::AMQP::MqttTopicExchange", "LavinMQ::AMQP::RkIterator", "LavinMQ::Client"]
+definitions = ["LavinMQ::VHostDefinitions", "LavinMQ::GlobalDefinitions", "LavinMQ::DefinitionsStore", "LavinMQ::Parameter", "LavinMQ::ParameterTarget", "LavinMQ::ParameterStore", "LavinMQ::Policy", "LavinMQ::OperatorPolicy", "LavinMQ::PolicyTarget", "LavinMQ::HTTP::DefinitionsController", "LavinMQ::HTTP::ParametersController", "LavinMQ::HTTP::BindingsController", "LavinMQ::HTTP::QueuesController", "LavinMQ::HTTP::ExchangesController", "LavinMQ::HTTP::QueueHelpers", "LavinMQ::HTTP::ExchangeHelpers"]
+dead_lettering = ["LavinMQ::AMQP::Argument::DeadLettering", "LavinMQ::AMQP::ArgumentValidator::DeadLetteringValidator", "LavinMQ::AMQP::DelayedQueue", "LavinMQ::AMQP::DelayedMessageStore", "LavinMQ::AMQP::DelayedExchangeQueue", "LavinMQ::AMQP::DurableDelayedExchangeQueue", "LavinMQ::AMQP::DelayedRetryQueue", "LavinMQ::AMQP::DurableDelayedRetryQueue", "LavinMQ::Deduplication"]
+mqtt = ["LavinMQ::MQTT"]
+auth_vhost = ["LavinMQ::Auth", "LavinMQ::VHost", "LavinMQ::VHostStore", "LavinMQ::DeletedVHostStats", "LavinMQ::HTTP::AuthHandler", "LavinMQ::HTTP::RequireUserHandler", "LavinMQ::HTTP::UsersController", "LavinMQ::HTTP::UserHelpers", "LavinMQ::HTTP::PermissionsController", "LavinMQ::HTTP::PermissionGroupsController", "LavinMQ::HTTP::VHostsController", "LavinMQ::HTTP::VHostLimitsController", "LavinMQ::HTTP::OAuthController", "LavinMQ::HTTP::OAuth2"]

@@ -1071,7 +1071,7 @@ module CrystalVerifier::Analysis
         if ssl_socket_type?(field_type) && !has_ssl_duplex && accs.all? { |a| a.is_ssl_read || a.is_ssl_write }
           next
         end
-        byte_size = MTAuditor.abi_size_of(field_type, @types_by_name)
+        byte_size = lookup_field_byte_size(state_root) || MTAuditor.abi_size_of(field_type, @types_by_name)
         is_multiword = byte_size > 8
 
         # Keep single-word non-asymmetric non-lazy fields out unless they are unguarded shared writes in Parallel.
@@ -1633,6 +1633,23 @@ module CrystalVerifier::Analysis
       td = @types_by_name[owner]?
       return nil unless td
       td.class_fields.try &.find { |f| f.name == cvar_name }.try(&.type_name)
+    end
+
+    private def lookup_field_byte_size(state_root : String) : Int32?
+      if idx = state_root.index('#')
+        owner = state_root[0...idx]
+        norm = EscapeAnalyzer.normalize_ivar(state_root[(idx + 1)..])
+        if td = @types_by_name[owner]?
+          return td.fields.find { |f| EscapeAnalyzer.normalize_ivar(f.name) == norm }.try(&.byte_size)
+        end
+      elsif idx = state_root.index("::@@")
+        owner = state_root[0...idx]
+        cvar = state_root[(idx + 2)..]
+        if td = @types_by_name[owner]?
+          return td.class_fields.try &.find { |f| f.name == cvar }.try(&.byte_size)
+        end
+      end
+      nil
     end
 
     private def resolve_expr_type(expr : CIR::Expr, var_types : Hash(String, String)) : String

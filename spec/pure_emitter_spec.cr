@@ -473,4 +473,64 @@ describe CrystalVerifier::Backend::PureFunctionEmitter do
       File.delete?(tmp_file)
     end
   end
+
+  it "escapes Lean 4 keywords from ValueLowering::LEAN_KEYWORDS such as from and to in emitted structures" do
+    sp = CIR::Span.zero
+    msg_td = CIR::TypeDef.new(
+      name: "Packet",
+      kind: CIR::TypeKind::Struct,
+      span: sp,
+      fields: [
+        CIR::Field.new(name: "@from", type_name: "Int32", span: sp),
+        CIR::Field.new(name: "@to", type_name: "Int32", span: sp),
+        CIR::Field.new(name: "@term", type_name: "Int64", span: sp),
+      ],
+    )
+    getter_fn = CIR::Function.new(
+      id: "Packet#sender",
+      owner: "Packet",
+      name: "sender",
+      params: [] of CIR::Param,
+      return_type: "Int32",
+      effects: [CIR::Effect::Pure],
+      body: [
+        CIR::Stmt.new(kind: "return", expr: CIR::Expr.new(kind: "ivar", name: "@from", type_name: "Int32", span: sp), span: sp),
+      ],
+      span: sp,
+      drift_hash: "pkt1",
+    )
+    mod = CIR::Module.new(
+      entrypoint: "packet.cr",
+      drift_hash: "pkt0",
+      types: [msg_td],
+      functions: [getter_fn],
+    )
+    res = CrystalVerifier::Backend::PureFunctionEmitter.emit(mod, namespace: "KeywordCheck")
+    res.source.should contain("«from» : BitVec 32")
+    res.source.should contain("«to» : BitVec 32")
+    res.source.should contain("self.«from»")
+
+    lean_dir = File.expand_path("../lean", __DIR__)
+    tmp_file = File.tempname("pure_emitter_kw_", ".lean")
+    begin
+      File.write(tmp_file, res.source)
+      stdout = IO::Memory.new
+      stderr = IO::Memory.new
+      env = {"PATH" => "#{ENV["HOME"]}/.elan/bin:#{ENV["PATH"]?}"}
+      status = Process.run(
+        "lake",
+        ["env", "lean", tmp_file],
+        chdir: lean_dir,
+        env: env,
+        output: stdout,
+        error: stderr,
+      )
+      unless status.success?
+        fail "Lean 4 typecheck failed for keyword escaping (exit #{status.exit_code}):\nSTDOUT:\n#{stdout}\nSTDERR:\n#{stderr}\nSOURCE:\n#{res.source}"
+      end
+      status.exit_code.should eq(0)
+    ensure
+      File.delete?(tmp_file)
+    end
+  end
 end

@@ -1068,5 +1068,50 @@ describe CrystalVerifier::Analysis::MTAuditor do
       diags = MTA.new(make_module([local_td], [fn])).audit
       diags.should be_empty
     end
+
+    it "records 8-byte size for external Class? fields via compiler reference_like? while keeping Int32? and Bool? multiword" do
+      source = <<-CR
+        require "uri"
+
+        class Holder
+          property endpoint : URI?
+          property count : Int32?
+          property flag : Bool?
+
+          def initialize
+            @endpoint = nil
+            @count = nil
+            @flag = nil
+          end
+
+          def update(u : URI?, n : Int32?, f : Bool?)
+            @endpoint = u
+            @count = n
+            @flag = f
+          end
+        end
+
+        h = Holder.new
+        spawn { h.update(URI.parse("https://example.com"), 1, true) }
+        spawn { h.update(nil, nil, false) }
+        CR
+
+      tmp = File.tempname("cv_refsize_", ".cr")
+      begin
+        File.write(tmp, source)
+        analysis = CrystalVerifier::Frontend.analyze_closed_world(tmp)
+        mod = CrystalVerifier::Frontend::CirDumper.new(analysis).dump
+        td = mod.types.find { |t| t.name == "Holder" }.not_nil!
+        td.fields.find { |f| f.name == "@endpoint" }.not_nil!.byte_size.should eq(8)
+        td.fields.find { |f| f.name == "@count" }.not_nil!.byte_size.should be_nil
+        td.fields.find { |f| f.name == "@flag" }.not_nil!.byte_size.should be_nil
+
+        diags = MTA.new(mod, extra_shared_roots: ["Holder"]).audit
+        mt001 = diags.select { |d| d.code == MTA::CODE_MULTIWORD_TEAR }
+        mt001.any? { |d| d.message.includes?("@endpoint") }.should be_false
+      ensure
+        File.delete?(tmp)
+      end
+    end
   end
 end
