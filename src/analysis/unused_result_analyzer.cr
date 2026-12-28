@@ -14,6 +14,7 @@ module CrystalVerifier::Analysis
   class UnusedResultAnalyzer
     CODE_IGNORED_TRY_SEND     = "CH001_IGNORED_TRY_SEND"
     CODE_IGNORED_FAILURE_BOOL = "RV001_IGNORED_FAILURE_BOOL"
+    CODE_EMPTY_RESCUE         = "RV002_EMPTY_RESCUE"
 
     VOID_ITERATORS = Set{
       "each", "times", "tap", "each_key", "each_value",
@@ -476,6 +477,18 @@ module CrystalVerifier::Analysis
         scan_stmt_list(stmt.body, fn, local_caps, value_used)
         scan_stmt_list(stmt.else_body, fn, local_caps, value_used)
         scan_stmt_list(stmt.ensure_body, fn, local_caps, value_used: false)
+      when "empty_rescue"
+        rescued = (stmt.target || "").strip
+        is_broad = rescued.empty? || rescued.split(',').any? { |t| t.strip.lstrip(':').in?("Exception", "StandardError") }
+        if is_broad
+          label = rescued.empty? ? "bare `rescue`" : "`rescue #{rescued}`"
+          add_diagnostic(
+            code: CODE_EMPTY_RESCUE,
+            severity: "warning",
+            message: "#{CODE_EMPTY_RESCUE} in #{fn.id}: empty #{label} silently swallows exceptions without logging, re-raising, or returning a fallback.",
+            span: stmt.span,
+          )
+        end
       when "expr"
         if expr = stmt.expr
           scan_expr(expr, fn, local_caps, value_used: value_used)

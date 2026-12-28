@@ -18,6 +18,9 @@ instance : DecidableEq CrystalString := fun a b =>
   else
     isFalse (fun hab => h (by cases hab; rfl))
 
+instance : Repr CrystalString where
+  reprPrec s prec := reprPrec s.bytes.data.toList prec
+
 def CrystalString.empty : CrystalString :=
   ⟨ByteArray.empty⟩
 

@@ -655,4 +655,32 @@ describe CrystalVerifier::Backend::VCGen do
       tmp.delete
     end
   end
+
+  it "A6: emits CrystalStd.String import and autoImplicit false, and type-checks CrystalString/BytesView deriving DecidableEq, Repr" do
+    sp = CIR::Span.new("app.cr", 1, 1)
+    td = CIR::TypeDef.new(
+      name: "Packet",
+      kind: CIR::TypeKind::Struct,
+      fields: [
+        CIR::Field.new("@label", "String"),
+        CIR::Field.new("@payload", "Bytes"),
+      ],
+      span: sp,
+    )
+    mod = CIR::Module.new(entrypoint: "app.cr", drift_hash: "0" * 64, types: [td], functions: [] of CIR::Function)
+    emitted = CrystalVerifier::Backend::LeanEmitter.emit_source(mod, obligations: [] of CrystalVerifier::Backend::VCGen::VCObligation)
+    emitted.should contain("import CrystalStd.String")
+    emitted.should contain("set_option autoImplicit false")
+
+    struct_src = "#{emitted}\n#check (inferInstance : DecidableEq Packet)\n#check (inferInstance : Repr Packet)\n"
+    lean_tmp = File.tempfile("cv_a6_struct", ".lean") { |f| f.print(struct_src) }
+    begin
+      stdout_buf = IO::Memory.new
+      stderr_buf = IO::Memory.new
+      status = Process.run("lake", ["env", "lean", lean_tmp.path], chdir: CrystalVerifier::Backend::VCGen.default_lean_dir, output: stdout_buf, error: stderr_buf)
+      status.success?.should be_true, "Lean failed:\n#{stdout_buf}\n#{stderr_buf}"
+    ensure
+      lean_tmp.delete
+    end
+  end
 end

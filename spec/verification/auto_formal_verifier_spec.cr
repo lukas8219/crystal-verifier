@@ -216,4 +216,28 @@ describe CrystalVerifier::Verification::AutoFormalVerifier do
     summary.gaps.first.file.should eq("src/math.cr")
     summary.gaps.first.file.should_not start_with("/tmp/fake_repo")
   end
+
+  it "A2: skips closed-world dead-method pruning when manifest selects explicit targets" do
+    sp = CIR::Span.new("/tmp/fake_repo/src/target.cr", 10, 1)
+    fn_main = CIR::Function.new(
+      id: "<main>", owner: "", name: "<main>", params: [] of CIR::Param, return_type: "Nil", effects: [] of CIR::Effect, is_main: true,
+      body: [] of CIR::Stmt, span: sp,
+    )
+    fn_target = CIR::Function.new(
+      id: "Mod::Helper#calc", owner: "Mod::Helper", name: "calc", params: [CIR::Param.new("x", "Int32")], return_type: "Int32", effects: [] of CIR::Effect,
+      body: [CIR::Stmt.new(kind: "return", expr: CIR::Expr.new(kind: "var", type_name: "Int32", name: "x", span: sp), span: sp)],
+      span: sp,
+    )
+    mod = CIR::Module.new(entrypoint: "/tmp/fake_repo/src/app.cr", drift_hash: "0" * 64, functions: [fn_main, fn_target])
+    manifest = CrystalVerifier::Frontend::Manifest.new(name: "slice_test", entrypoint: "/tmp/fake_repo/src/app.cr", targets: ["Mod::Helper"])
+
+    summary_untargeted = CrystalVerifier::Verification::AutoFormalVerifier.new(
+      mod, repo: "slice", commit: "0", root_dir: "/tmp/fake_repo", library_mode: false, verify_lean: false).verify
+    summary_untargeted.total_selected_fns.should eq(0)
+
+    summary_targeted = CrystalVerifier::Verification::AutoFormalVerifier.new(
+      mod, repo: "slice", commit: "0", root_dir: "/tmp/fake_repo", library_mode: false, verify_lean: false, manifest: manifest).verify
+    summary_targeted.total_selected_fns.should eq(1)
+    summary_targeted.functions.first.fn_id.should eq("Mod::Helper#calc")
+  end
 end

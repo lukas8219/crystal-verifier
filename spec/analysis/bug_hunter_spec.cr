@@ -338,6 +338,308 @@ describe CrystalVerifier::Analysis::BugHunter do
     cast_finding.suggested_fix.should contain(">= 0")
   end
 
+  it "BUG006: flags unanchored ^/$ regexes and unanchored host regexes in guards while skipping /m and \\A...\\z" do
+    source = <<-CR
+      def bad_line_anchors(token : String) : Bool
+        token.matches?(/^[a-z0-9-]+$/)
+      end
+
+      def good_string_anchors(token : String) : Bool
+        token.matches?(/\\A[a-z0-9-]+\\z/)
+      end
+
+      def good_multiline(body : String) : Bool
+        body.matches?(/^header:/m)
+      end
+
+      def good_char_class_caret(s : String) : Bool
+        s.matches?(/\\A[^\\/]+\\z/)
+      end
+
+      def bad_start_before_to_i(raw : String) : Int32
+        if raw.match(/^\\d{4}/)
+          return raw.to_i
+        end
+        0
+      end
+
+      def bad_host_regex(host : String) : Bool
+        if host.matches?(/example\\.org/)
+          return true
+        end
+        false
+      end
+
+      def good_host_regex(host : String) : Bool
+        if host.matches?(/\\Aexample\\.org\\z/)
+          return true
+        end
+        false
+      end
+
+      def bad_guard_if(code : String) : Bool
+        return false unless code =~ /^\\w+$/
+        true
+      end
+
+      def good_non_guard_replace(s : String) : String
+        s.gsub(/^prefix/, "")
+      end
+
+      puts bad_line_anchors("abc")
+      puts good_string_anchors("abc")
+      puts good_multiline("header: ok")
+      puts good_char_class_caret("abc")
+      puts bad_start_before_to_i("2026-01")
+      puts bad_host_regex("example.org")
+      puts good_host_regex("example.org")
+      puts bad_guard_if("abc")
+      puts good_non_guard_replace("prefix_x")
+      CR
+
+    findings = hunt_source(source)
+    bugs = findings.select { |f| f.rule_id == "BUG006" }
+    bugs.any? { |f| f.method == "bad_start_before_to_i" }.should be_true
+    bugs.any? { |f| f.method == "bad_host_regex" }.should be_true
+    bugs.any? { |f| f.method == "bad_guard_if" }.should be_true
+    bugs.any? { |f| f.method == "good_string_anchors" }.should be_false
+    bugs.any? { |f| f.method == "good_multiline" }.should be_false
+    bugs.any? { |f| f.method == "good_char_class_caret" }.should be_false
+    bugs.any? { |f| f.method == "good_host_regex" }.should be_false
+    bugs.any? { |f| f.method == "good_non_guard_replace" }.should be_false
+  end
+
+  it "BUG007: flags host ends_with? without leading dot while skipping leading dot or equality-guarded checks" do
+    source = <<-CR
+      require "uri"
+
+      def bad_suffix(uri : URI) : Bool
+        h = uri.host
+        return false unless h
+        h.ends_with?("example.org")
+      end
+
+      def bad_try_suffix(uri : URI) : Bool
+        uri.host.try(&.ends_with?("example.net")) || false
+      end
+
+      def good_dot_suffix(uri : URI) : Bool
+        h = uri.host
+        return false unless h
+        h == "example.org" || h.ends_with?(".example.org")
+      end
+
+      def good_eq_guarded(host : String) : Bool
+        host == "example.org" || host.ends_with?("example.org")
+      end
+
+      def good_non_host_suffix(filename : String) : Bool
+        filename.ends_with?("archive.tar")
+      end
+
+      u = URI.parse("https://example.org")
+      puts bad_suffix(u)
+      puts bad_try_suffix(u)
+      puts good_dot_suffix(u)
+      puts good_eq_guarded("example.org")
+      puts good_non_host_suffix("a.tar")
+      CR
+
+    findings = hunt_source(source)
+    bugs = findings.select { |f| f.rule_id == "BUG007" }
+    bugs.any? { |f| f.method == "bad_suffix" }.should be_true
+    bugs.any? { |f| f.method == "bad_try_suffix" }.should be_true
+    bugs.any? { |f| f.method == "good_dot_suffix" }.should be_false
+    bugs.any? { |f| f.method == "good_eq_guarded" }.should be_false
+    bugs.any? { |f| f.method == "good_non_host_suffix" }.should be_false
+  end
+
+  it "BUG008: flags hash/== field mismatch and non-numeric == 0 while ignoring consistent types and enums" do
+    source = <<-CR
+      require "xml"
+
+      struct BadKey
+        property a : String
+        property b : String
+
+        def initialize(@a : String, @b : String)
+        end
+
+        def_hash @a, @b
+
+        def ==(other : self) : Bool
+          @a == other.@a
+        end
+      end
+
+      struct GoodKey
+        property a : String
+        property b : String
+
+        def initialize(@a : String, @b : String)
+        end
+
+        def_hash @a, @b
+
+        def ==(other : self) : Bool
+          @a == other.@a && @b == other.@b
+        end
+      end
+
+      enum Mode
+        Fast = 0
+        Slow = 1
+      end
+
+      struct CustomNum
+        def initialize(@v : Int32)
+        end
+
+        def ==(n : Int32) : Bool
+          @v == n
+        end
+      end
+
+      def bad_nodeset_zero(ns : XML::NodeSet) : Bool
+        ns == 0
+      end
+
+      def good_nodeset_empty(ns : XML::NodeSet) : Bool
+        ns.size == 0
+      end
+
+      def good_enum_zero(m : Mode) : Bool
+        m == 0
+      end
+
+      def good_custom_eq(c : CustomNum) : Bool
+        c == 0
+      end
+
+      bk = BadKey.new("a", "b")
+      gk = GoodKey.new("a", "b")
+      doc = XML.parse("<r/>")
+      puts bk == bk
+      puts gk == gk
+      puts bad_nodeset_zero(doc.xpath_nodes("/r"))
+      puts good_nodeset_empty(doc.xpath_nodes("/r"))
+      puts good_enum_zero(Mode::Fast)
+      puts good_custom_eq(CustomNum.new(0))
+      CR
+
+    findings = hunt_source(source)
+    hash_bugs = findings.select { |f| f.rule_id == "BUG008" && f.category == "HASH_EQ_MISMATCH" }
+    eq_bugs = findings.select { |f| f.rule_id == "BUG008" && f.category == "NON_NUMERIC_ZERO_EQ" }
+    hash_bugs.any? { |f| f.state_root == "BadKey#hash/==" }.should be_true
+    hash_bugs.any? { |f| f.state_root == "GoodKey#hash/==" }.should be_false
+    eq_bugs.any? { |f| f.method == "bad_nodeset_zero" }.should be_true
+    eq_bugs.any? { |f| f.method == "good_nodeset_empty" }.should be_false
+    eq_bugs.any? { |f| f.method == "good_enum_zero" }.should be_false
+    eq_bugs.any? { |f| f.method == "good_custom_eq" }.should be_false
+  end
+
+  it "BUG009: flags empty bare/Exception rescues while ignoring narrow typed rescues and non-empty handlers" do
+    source = <<-CR
+      def bad_bare_rescue
+        begin
+          puts "work"
+        rescue
+        end
+      end
+
+      def bad_exception_rescue
+        begin
+          puts "work"
+        rescue ex : Exception
+        end
+      end
+
+      def good_narrow_rescue
+        begin
+          puts "work"
+        rescue KeyError
+        end
+      end
+
+      def good_handled_rescue
+        begin
+          puts "work"
+        rescue ex
+          puts ex.message
+        end
+      end
+
+      bad_bare_rescue
+      bad_exception_rescue
+      good_narrow_rescue
+      good_handled_rescue
+      CR
+
+    findings = hunt_source(source)
+    bugs = findings.select { |f| f.rule_id == "BUG009" }
+    bugs.any? { |f| f.method == "bad_bare_rescue" }.should be_true
+    bugs.any? { |f| f.method == "bad_exception_rescue" }.should be_true
+    bugs.any? { |f| f.method == "good_narrow_rescue" }.should be_false
+    bugs.any? { |f| f.method == "good_handled_rescue" }.should be_false
+  end
+
+  it "FP5: suppresses provably in-range BUG003 casts (rand, literal size, bitmask, shift, dominating bytesize > 255)" do
+    source = <<-CR
+      require "random/secure"
+
+      def safe_rand_range : UInt64
+        x = Random::Secure.rand(0_i64..Int64::MAX)
+        x.to_u64
+      end
+
+      def safe_rand_int : UInt8
+        x = rand(256)
+        x.to_u8
+      end
+
+      def safe_bitmask(v : UInt16) : UInt8
+        (v & 0xFF_u16).to_u8
+      end
+
+      def safe_bitshift(v : UInt16) : UInt8
+        (v >> 8).to_u8
+      end
+
+      def safe_bytesize_guard(user : String, pass : String) : Tuple(UInt8, UInt8)
+        raise "too long" if user.bytesize > 255 || pass.bytesize > 255
+        {user.bytesize.to_u8, pass.bytesize.to_u8}
+      end
+
+      def safe_literal_size(flag : Bool) : UInt8
+        methods = flag ? Bytes[0x00_u8, 0x02_u8] : Bytes[0x00_u8]
+        methods.size.to_u8
+      end
+
+      def still_unsafe_partial_guard(version : Int32) : UInt8
+        raise "invalid" if version > 4 || version == 0
+        version.to_u8
+      end
+
+      puts safe_rand_range
+      puts safe_rand_int
+      puts safe_bitmask(0x1234_u16)
+      puts safe_bitshift(0x1234_u16)
+      puts safe_bytesize_guard("a", "b")
+      puts safe_literal_size(true)
+      puts still_unsafe_partial_guard(3)
+      CR
+
+    findings = hunt_source(source)
+    bugs = findings.select { |f| f.rule_id == "BUG003" }
+    bugs.any? { |f| f.method == "safe_rand_range" }.should be_false
+    bugs.any? { |f| f.method == "safe_rand_int" }.should be_false
+    bugs.any? { |f| f.method == "safe_bitmask" }.should be_false
+    bugs.any? { |f| f.method == "safe_bitshift" }.should be_false
+    bugs.any? { |f| f.method == "safe_bytesize_guard" }.should be_false
+    bugs.any? { |f| f.method == "safe_literal_size" }.should be_false
+    bugs.any? { |f| f.method == "still_unsafe_partial_guard" }.should be_true
+  end
+
   it "BUG004: flags direct File.write and transitive blocking/IO calls under lock while ignoring spawn, Log, and IO::Memory" do
     source = <<-CR
       require "sync/mutex"

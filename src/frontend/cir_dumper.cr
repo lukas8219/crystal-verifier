@@ -18,6 +18,7 @@ module CrystalVerifier::Frontend
     )
       @diagnostics = [] of CIR::Diagnostic
       @visited_types = Set(String).new
+      @known_type_names = Set(String).new
       @types = {} of String => CIR::TypeDef
       @functions = {} of String => CIR::Function
       @instantiated_by_loc = {} of Tuple(String, Int32, Int32, String) => Array(Crystal::Def)
@@ -27,6 +28,7 @@ module CrystalVerifier::Frontend
 
     def dump : CIR::Module
       build_instantiated_def_index
+      collect_known_type_names(@analysis.program, Set(String).new)
       collect_types(@analysis.program)
       collect_top_level_defs(@analysis.program)
       collect_main_function(@analysis.node)
@@ -80,6 +82,18 @@ module CrystalVerifier::Frontend
         end
       end
       d
+    end
+
+    private def collect_known_type_names(container : Crystal::Type, visited : Set(String)) : Nil
+      subtypes = container.types?
+      return unless subtypes
+      subtypes.each_value do |type|
+        full_name = type.to_s
+        next if visited.includes?(full_name)
+        visited << full_name
+        @known_type_names << full_name if selected_type?(type)
+        collect_known_type_names(type, visited)
+      end
     end
 
     private def collect_types(container : Crystal::Type) : Nil
@@ -854,7 +868,16 @@ module CrystalVerifier::Frontend
           else_body = [] of CIR::Stmt
           if rescues = node.rescues
             rescues.each do |res|
-              else_body.concat(lower_node_to_stmts(res.body, effects, calls, guarded_locks, type_env, owner))
+              if res.body.is_a?(Crystal::Nop)
+                rescued_types = res.types.try(&.map(&.to_s).join(",")) || ""
+                else_body << CIR::Stmt.new(
+                  kind: "empty_rescue",
+                  target: rescued_types,
+                  span: span_from_node(res),
+                )
+              else
+                else_body.concat(lower_node_to_stmts(res.body, effects, calls, guarded_locks, type_env, owner))
+              end
             end
           end
           if node_else = node.else
@@ -974,6 +997,23 @@ module CrystalVerifier::Frontend
           CIR::Expr.new(kind: "lit_bool", type_name: "Bool", value: JSON::Any.new(node.value), span: span)
         when Crystal::StringLiteral
           CIR::Expr.new(kind: "lit_string", type_name: "String", value: JSON::Any.new(node.value), span: span)
+        when Crystal::RegexLiteral
+          if val = node.value.as?(Crystal::StringLiteral)
+            opts = String.build do |io|
+              io << 'i' if node.options.includes?(Regex::CompileOptions::IGNORE_CASE)
+              io << 'm' if node.options.includes?(Regex::CompileOptions::MULTILINE_ONLY)
+              io << 'x' if node.options.includes?(Regex::CompileOptions::EXTENDED)
+            end
+            CIR::Expr.new(
+              kind: "lit_regex",
+              type_name: resolve_type_fallback(tname, "Regex"),
+              value: JSON::Any.new(val.value),
+              name: opts.empty? ? nil : opts,
+              span: span,
+            )
+          else
+            CIR::Expr.new(kind: "unsupported", type_name: resolve_type_fallback(tname, "Regex"), name: "Crystal::RegexLiteral", span: span)
+          end
         when Crystal::StringInterpolation
           parts = node.expressions.map { |e| lower_expr(e, effects, calls, guarded_locks, type_env, owner) }
           CIR::Expr.new(kind: "string_interp", type_name: "String", args: parts, span: span)
@@ -1000,10 +1040,19 @@ module CrystalVerifier::Frontend
           raw = node.to_s
           if node.is_a?(Crystal::Path) && (resolved_int = resolve_int_constant(node, tname))
             CIR::Expr.new(kind: "lit_int", type_name: resolved_int[0], value: JSON::Any.new(resolved_int[1]), span: span)
+          elsif node.is_a?(Crystal::Path) && (resolved_re = resolve_regex_constant(node))
+            CIR::Expr.new(
+              kind: "lit_regex",
+              type_name: resolve_type_fallback(tname, "Regex"),
+              value: JSON::Any.new(resolved_re[0]),
+              name: resolved_re[1],
+              span: span,
+            )
           else
-            path_fallback = node.is_a?(Crystal::Path) ? resolve_path_const_type(node, owner) : nil
-            resolved = resolve_type_fallback(tname, path_fallback || raw)
-            CIR::Expr.new(kind: "const", type_name: resolved, name: raw, span: span)
+            qual_name = node.is_a?(Crystal::Path) ? qualify_path_name(node, owner) : raw
+            path_fallback = node.is_a?(Crystal::Path) ? resolve_path_const_type(node, owner, qual_name) : nil
+            resolved = resolve_type_fallback(tname, path_fallback || qual_name)
+            CIR::Expr.new(kind: "const", type_name: resolved, name: qual_name, span: span)
           end
         when Crystal::ArrayLiteral
           arr_type = tname
@@ -1346,6 +1395,11 @@ module CrystalVerifier::Frontend
                           else
                             nil
                           end
+          block_params = if (blk = node.block) && !blk.args.empty?
+                           blk.args.map(&.name)
+                         else
+                           nil
+                         end
 
           if call_can_yield?(node, type_env)
             effects << CIR::Effect::CanYield
@@ -1379,6 +1433,7 @@ module CrystalVerifier::Frontend
               name: node.name,
               args: all_args,
               inlined_block: inlined_block,
+              block_params: block_params,
               span: span,
             )
           else
@@ -1400,6 +1455,7 @@ module CrystalVerifier::Frontend
               args: arg_exprs,
               value: split_meta,
               inlined_block: inlined_block,
+              block_params: block_params,
               span: span,
             )
           end
@@ -1458,7 +1514,27 @@ module CrystalVerifier::Frontend
       end
     end
 
-    private def resolve_path_const_type(node : Crystal::Path, owner : String = "") : String?
+    private def qualify_path_name(node : Crystal::Path, owner : String = "") : String
+      raw = node.to_s
+      return raw if node.global? || owner.empty? || owner == "<main>" || owner == "Program"
+      return raw if node.target_const
+      if tt = node.target_type
+        tt_s = tt.to_s.sub(/\.class\z/, "")
+        return tt_s if !tt_s.empty? && tt_s != "Unknown" && tt_s.ends_with?("::#{raw}")
+      end
+      unless raw.starts_with?("::")
+        parts = owner.split("::")
+        (parts.size - 1).downto(0) do |i|
+          cand = "#{parts[0..i].join("::")}::#{raw}"
+          return cand if @known_type_names.includes?(cand)
+        end
+      end
+      raw
+    rescue
+      node.to_s
+    end
+
+    private def resolve_path_const_type(node : Crystal::Path, owner : String = "", qual_name : String = "") : String?
       if tc = node.target_const
         if tc.name == "INSTANCE"
           ns = tc.namespace.to_s
@@ -1480,10 +1556,21 @@ module CrystalVerifier::Frontend
       end
       if node.names.size >= 2 && node.names.last == "INSTANCE"
         prefix = node.names[0...-1].join("::")
-        if !owner.empty? && !@types.has_key?(prefix) && !prefix.starts_with?("#{owner}::") && !node.global?
+        if !owner.empty? && !@known_type_names.includes?(prefix) && !@types.has_key?(prefix) && !prefix.starts_with?("#{owner}::") && !node.global?
           return "#{owner}::#{prefix}"
         end
         return prefix
+      end
+      if !qual_name.empty? && @known_type_names.includes?(qual_name)
+        return qual_name
+      end
+      if !node.global? && !owner.empty? && owner != "<main>" && owner != "Program"
+        raw = node.to_s
+        parts = owner.split("::")
+        (parts.size - 1).downto(0) do |i|
+          cand = "#{parts[0..i].join("::")}::#{raw}"
+          return cand if @known_type_names.includes?(cand)
+        end
       end
       nil
     rescue
@@ -1873,6 +1960,63 @@ module CrystalVerifier::Frontend
     private def signed_int_type_name?(tname : String?) : Bool
       return false unless t = tname
       SIGNED_INT_TYPE_NAMES.includes?(t)
+    end
+
+    private def resolve_regex_constant(node : Crystal::Path) : Tuple(String, String?)?
+      cnst = node.target_const
+      if cnst.nil?
+        raw = node.to_s
+        if raw.starts_with?("$Regex")
+          if found = @analysis.program.types[raw]?.as?(Crystal::Const)
+            cnst = found
+          end
+        end
+      end
+      return nil unless cnst
+      eval_regex_ast(cnst.value)
+    rescue
+      nil
+    end
+
+    private def eval_regex_ast(node : Crystal::ASTNode, depth : Int32 = 0) : Tuple(String, String?)?
+      return nil if depth > 8
+      case node
+      when Crystal::RegexLiteral
+        if val = node.value.as?(Crystal::StringLiteral)
+          opts = String.build do |io|
+            io << 'i' if node.options.includes?(Regex::CompileOptions::IGNORE_CASE)
+            io << 'm' if node.options.includes?(Regex::CompileOptions::MULTILINE_ONLY)
+            io << 'x' if node.options.includes?(Regex::CompileOptions::EXTENDED)
+          end
+          return {val.value, opts.empty? ? nil : opts}
+        end
+      when Crystal::Call
+        if node.name == "new" && (obj = node.obj) && obj.to_s.lstrip(':') == "Regex" && !node.args.empty?
+          if pat_lit = node.args[0].as?(Crystal::StringLiteral)
+            bits = 0
+            if opt_arg = node.args[1]?
+              if opt_arg.is_a?(Crystal::Call) && opt_arg.name == "new" && (first_num = opt_arg.args.first?.as?(Crystal::NumberLiteral))
+                bits = first_num.value.to_i? || 0
+              elsif opt_num = opt_arg.as?(Crystal::NumberLiteral)
+                bits = opt_num.value.to_i? || 0
+              end
+            end
+            opts = String.build do |io|
+              io << 'i' if (bits & 0x01) != 0
+              io << 'm' if (bits & 0x04) != 0
+              io << 'x' if (bits & 0x08) != 0
+            end
+            return {pat_lit.value, opts.empty? ? nil : opts}
+          end
+        end
+      when Crystal::Path
+        if cnst = node.target_const
+          return eval_regex_ast(cnst.value, depth + 1)
+        end
+      when Crystal::Expressions
+        return eval_regex_ast(node.expressions.first, depth + 1) if node.expressions.size == 1
+      end
+      nil
     end
 
     private def resolve_int_constant(node : Crystal::Path, tname : String) : Tuple(String, String)?
