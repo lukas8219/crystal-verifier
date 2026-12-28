@@ -991,6 +991,106 @@ describe CrystalVerifier::Analysis::BugHunter do
     bugs.any? { |f| f.method == "safe_json_as_i64" }.should be_false
   end
 
+  it "dispatches BUG010-BUG013 and respects enabled_rules filtering" do
+    source = <<-CR
+      require "sync/mutex"
+
+      def leaked_file(path : String) : Int64
+        f = File.open(path, "r")
+        f.size
+      end
+
+      class GuardedBox
+        def initialize
+          @mu = Sync::Mutex.new
+          @ready = false
+          @items = [1, 2, 3]
+        end
+
+        def mark_ready
+          @mu.synchronize { @ready = true }
+        end
+
+        def check_outside_lock
+          if @ready
+            @mu.synchronize { @items << 4 }
+          end
+        end
+
+        def pop_item : Int32
+          @items.pop
+        end
+
+        def escape_items : Array(Int32)
+          @mu.synchronize { @items }
+        end
+
+        def clear_items : Nil
+          @mu.synchronize { @items.clear }
+        end
+      end
+
+      def lookup_unchecked(tbl : Hash(String, Int32), key : String) : Int32
+        tbl[key]
+      end
+
+      puts leaked_file("/tmp/demo.txt")
+      b = GuardedBox.new
+      b.mark_ready
+      b.check_outside_lock
+      puts b.pop_item
+      puts b.escape_items.size
+      b.clear_items
+      puts lookup_unchecked({"a" => 1}, "b")
+      CR
+
+    dir = File.tempname("cv_bh_cat_a_")
+    FileUtils.mkdir_p(dir)
+    path = File.join(dir, "app.cr")
+    File.write(path, source)
+    begin
+      analysis = CrystalVerifier::Frontend.analyze_closed_world(path)
+      mod = CrystalVerifier::Frontend::CirDumper.new(analysis).dump
+
+      all_findings = CrystalVerifier::Analysis::BugHunter.new(
+        mod,
+        repo: "bh_spec",
+        commit: "0",
+        root_dir: dir,
+        library_mode: true,
+      ).hunt
+
+      all_rules = all_findings.map(&.rule_id).to_set
+      all_rules.includes?("BUG010").should be_true
+      all_rules.includes?("BUG011").should be_true
+      all_rules.includes?("BUG012").should be_true
+      all_rules.includes?("BUG013").should be_true
+
+      only_12 = CrystalVerifier::Analysis::BugHunter.new(
+        mod,
+        repo: "bh_spec",
+        commit: "0",
+        root_dir: dir,
+        library_mode: true,
+        enabled_rules: Set{"BUG012"},
+      ).hunt
+      only_12.empty?.should be_false
+      only_12.all? { |f| f.rule_id == "BUG012" }.should be_true
+
+      only_10_13 = CrystalVerifier::Analysis::BugHunter.new(
+        mod,
+        repo: "bh_spec",
+        commit: "0",
+        root_dir: dir,
+        library_mode: true,
+        enabled_rules: Set{"BUG010", "BUG013"},
+      ).hunt
+      only_10_13.map(&.rule_id).to_set.should eq(Set{"BUG010", "BUG013"})
+    ensure
+      FileUtils.rm_rf(dir)
+    end
+  end
+
   it "coexists across BUG006-BUG009 and BUG014 with unified BUG003 guards" do
     source = <<-CR
       require "uri"
@@ -1043,16 +1143,32 @@ describe CrystalVerifier::Analysis::BugHunter do
       combined_checks("abc", URI.parse("https://example.org"), doc.xpath_nodes("/r"), "/tmp/p", IO::Memory.new, IO::Memory.new, 1, 1.5, 2)
       CR
 
-    findings = hunt_source(source)
-    rules = findings.map(&.rule_id).to_set
-    rules.should contain("BUG006")
-    rules.should contain("BUG007")
-    rules.should contain("BUG008")
-    rules.should contain("BUG009")
-    rules.should contain("BUG014")
-    bug3 = findings.select { |f| f.rule_id == "BUG003" }
-    bug3.any? { |f| f.message.includes?("float-to-integer") }.should be_true
-    bug3.any? { |f| f.message.includes?("`v`") || f.state_root.ends_with?(":v") }.should be_true
-    bug3.any? { |f| f.state_root.ends_with?(":x") }.should be_false
+    dir = File.tempname("cv_bh_coexist_")
+    FileUtils.mkdir_p(dir)
+    path = File.join(dir, "app.cr")
+    File.write(path, source)
+    begin
+      analysis = CrystalVerifier::Frontend.analyze_closed_world(path)
+      mod = CrystalVerifier::Frontend::CirDumper.new(analysis).dump
+      findings = CrystalVerifier::Analysis::BugHunter.new(mod, repo: "bh_spec", commit: "0", root_dir: dir, library_mode: true).hunt
+      rules = findings.map(&.rule_id).to_set
+      rules.should contain("BUG006")
+      rules.should contain("BUG007")
+      rules.should contain("BUG008")
+      rules.should contain("BUG009")
+      rules.should contain("BUG014")
+      bug3 = findings.select { |f| f.rule_id == "BUG003" }
+      bug3.any? { |f| f.message.includes?("float-to-integer") }.should be_true
+      bug3.any? { |f| f.message.includes?("`v`") || f.state_root.ends_with?(":v") }.should be_true
+      bug3.any? { |f| f.state_root.ends_with?(":x") }.should be_false
+
+      only_06 = CrystalVerifier::Analysis::BugHunter.new(mod, repo: "bh_spec", commit: "0", root_dir: dir, library_mode: true, enabled_rules: Set{"BUG006"}).hunt
+      only_06.map(&.rule_id).to_set.should eq(Set{"BUG006"})
+
+      only_14 = CrystalVerifier::Analysis::BugHunter.new(mod, repo: "bh_spec", commit: "0", root_dir: dir, library_mode: true, enabled_rules: Set{"BUG014"}).hunt
+      only_14.map(&.rule_id).to_set.should eq(Set{"BUG014"})
+    ensure
+      FileUtils.rm_rf(dir)
+    end
   end
 end

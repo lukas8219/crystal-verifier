@@ -3,6 +3,10 @@ require "digest/sha256"
 require "json"
 require "../cir"
 require "./execution_context_analyzer"
+require "./resource_leak_analyzer"
+require "./toctou_analyzer"
+require "./collection_safety_analyzer"
+require "./lock_escape_analyzer"
 
 module CrystalVerifier::Analysis
   struct BugFinding
@@ -51,7 +55,7 @@ module CrystalVerifier::Analysis
     end
   end
 
-  # General CIR static bug hunter covering BUG001-BUG009, BUG014 with dominating
+  # General CIR static bug hunter covering BUG001-BUG014 with dominating
   # path-guard tracking and Tricorder-style state-root clustering.
   class BugHunter
     RULE_DIV_BY_ZERO        = "BUG001"
@@ -63,6 +67,10 @@ module CrystalVerifier::Analysis
     RULE_HOST_SUFFIX_NO_DOT = "BUG007"
     RULE_SEMANTIC_CONTRACT  = "BUG008"
     RULE_EMPTY_RESCUE       = "BUG009"
+    RULE_RESOURCE_LEAK      = "BUG010"
+    RULE_TOCTOU             = "BUG011"
+    RULE_COLLECTION_SAFETY  = "BUG012"
+    RULE_LOCK_ESCAPE        = "BUG013"
     RULE_FS_TOCTOU          = "BUG014"
 
     BLOCKING_CALL_NAMES = Set{
@@ -258,36 +266,109 @@ module CrystalVerifier::Analysis
 
     def hunt : Array(BugFinding)
       @raw.clear
-      build_no_return_fns
-      build_blocking_summaries
       exec_ctx = ExecutionContextAnalyzer.new(@mod).analyze
+      run_core_rules = rule_enabled?(RULE_DIV_BY_ZERO) ||
+                       rule_enabled?(RULE_NOT_NIL) ||
+                       rule_enabled?(RULE_NARROWING_CAST) ||
+                       rule_enabled?(RULE_BLOCKING_IN_LOCK) ||
+                       rule_enabled?(RULE_LOCK_NO_ENSURE) ||
+                       rule_enabled?(RULE_UNANCHORED_REGEX) ||
+                       rule_enabled?(RULE_HOST_SUFFIX_NO_DOT) ||
+                       rule_enabled?(RULE_SEMANTIC_CONTRACT) ||
+                       rule_enabled?(RULE_EMPTY_RESCUE) ||
+                       rule_enabled?(RULE_FS_TOCTOU)
 
-      if rule_enabled?(RULE_SEMANTIC_CONTRACT)
-        check_hash_eq_contracts
-      end
+      if run_core_rules
+        build_no_return_fns
+        build_blocking_summaries
 
-      @mod.functions.each do |fn|
-        next if fn.id == "<main>" && fn.body.empty?
-        next if skip_file?(fn.span.file)
-        if !@library_mode && exec_ctx.has_closed_world_main && !exec_ctx.live_fns.includes?(fn.id)
-          next
+        if rule_enabled?(RULE_SEMANTIC_CONTRACT)
+          check_hash_eq_contracts
         end
 
-        vt = collect_var_types(fn)
-        to_int_targets = collect_to_int_targets(fn.body)
-        facts = PathFacts.new
-        # Parameters typed without Nil are already non-nil.
-        fn.params.each do |p|
-          facts.non_nil << p.name unless nilable_type?(p.type_name)
-          if info = INT_INFO[p.type_name]?
-            facts.non_negative << p.name unless info[1]
+        @mod.functions.each do |fn|
+          next if fn.id == "<main>" && fn.body.empty?
+          next if skip_file?(fn.span.file)
+          if !@library_mode && exec_ctx.has_closed_world_main && !exec_ctx.live_fns.includes?(fn.id)
+            next
+          end
+
+          vt = collect_var_types(fn)
+          to_int_targets = collect_to_int_targets(fn.body)
+          facts = PathFacts.new
+          # Parameters typed without Nil are already non-nil.
+          fn.params.each do |p|
+            facts.non_nil << p.name unless nilable_type?(p.type_name)
+            if info = INT_INFO[p.type_name]?
+              facts.non_negative << p.name unless info[1]
+            end
+          end
+          walk_stmts(fn, fn.body, vt, facts, active_lock: nil, exec_ctx: exec_ctx, in_guard: false, to_int_targets: to_int_targets)
+
+          if rule_enabled?(RULE_LOCK_NO_ENSURE)
+            check_lock_without_ensure(fn)
           end
         end
-        walk_stmts(fn, fn.body, vt, facts, active_lock: nil, exec_ctx: exec_ctx, in_guard: false, to_int_targets: to_int_targets)
+      end
 
-        if rule_enabled?(RULE_LOCK_NO_ENSURE)
-          check_lock_without_ensure(fn)
-        end
+      if rule_enabled?(RULE_RESOURCE_LEAK)
+        @raw.concat(
+          ResourceLeakAnalyzer.new(
+            @mod,
+            exec_ctx: exec_ctx,
+            repo: @repo,
+            commit: @commit,
+            root_dir: @root_dir,
+            library_mode: @library_mode,
+            include_deps: @include_deps,
+            cluster: false,
+          ).analyze
+        )
+      end
+
+      if rule_enabled?(RULE_TOCTOU)
+        @raw.concat(
+          ToctouAnalyzer.new(
+            @mod,
+            exec_ctx: exec_ctx,
+            repo: @repo,
+            commit: @commit,
+            root_dir: @root_dir,
+            library_mode: @library_mode,
+            include_deps: @include_deps,
+            cluster: false,
+          ).analyze
+        )
+      end
+
+      if rule_enabled?(RULE_COLLECTION_SAFETY)
+        @raw.concat(
+          CollectionSafetyAnalyzer.new(
+            @mod,
+            exec_ctx: exec_ctx,
+            repo: @repo,
+            commit: @commit,
+            root_dir: @root_dir,
+            library_mode: @library_mode,
+            include_deps: @include_deps,
+            cluster: false,
+          ).analyze
+        )
+      end
+
+      if rule_enabled?(RULE_LOCK_ESCAPE)
+        @raw.concat(
+          LockEscapeAnalyzer.new(
+            @mod,
+            exec_ctx: exec_ctx,
+            repo: @repo,
+            commit: @commit,
+            root_dir: @root_dir,
+            library_mode: @library_mode,
+            include_deps: @include_deps,
+            cluster: false,
+          ).analyze
+        )
       end
 
       findings = @cluster ? cluster(@raw) : @raw.dup
